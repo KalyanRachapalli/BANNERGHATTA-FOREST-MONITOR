@@ -9,6 +9,7 @@ from screening import (
     export_persistence_diagnostics,
     export_screening_vectors,
     run_screening,
+    save_screening_artifacts,
 )
 
 
@@ -16,6 +17,7 @@ def run_screen_stage(bundle, output_directory: Path, dndvi: float, dndbi: float,
                      robust_mad: bool, baseline_date: date, comparison_date: date):
     """Screen, export vectors, persistence diagnostics, and Hansen comparison."""
     screening = run_screening(bundle.stack_path, dndvi, dndbi, robust_mad=robust_mad)
+    save_screening_artifacts(screening, output_directory)
     vectors = export_screening_vectors(screening, output_directory)
     if bundle.annual_directory.is_dir() and baseline_date.year < comparison_date.year:
         export_persistence_diagnostics(

@@ -66,7 +66,7 @@ def run_pipeline(settings: RunSettings) -> RunArtifacts:
     )
     model = run_model_stage(bundle, screening, model_output, settings.samples,
                             settings.transition_years, settings.include_osm_roads,
-                            settings.past_date)
+                            settings.past_date, settings.high_threshold)
     params = {
         "mode": settings.mode, "synthetic": settings.mode == "synthetic",
         "past_date": settings.past_date, "current_date": settings.current_date,

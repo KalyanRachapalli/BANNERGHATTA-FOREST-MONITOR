@@ -15,8 +15,10 @@ from app import (
     _cause_display_rows,
     _change_summary_csv,
     _low_coverage_overlay,
+    _parameter_hash,
     _quality_summary,
     _review_report_matches,
+    _run_or_load,
     _usable_coverage_percent,
 )
 from config import RASTER_NODATA, PipelineSettings
@@ -41,6 +43,7 @@ from screening import (
     normalized_difference,
     polygons_from_mask,
     run_screening,
+    save_screening_artifacts,
 )
 from synthetic_data import generate_synthetic_bundle, load_precomputed_bundle
 from temporal_model import TEMPORAL_FEATURES, temporal_feature_periods, temporal_split
@@ -416,6 +419,60 @@ def test_synthetic_completed_review_report_requires_matching_digest(tmp_path) ->
     manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
     assert "not independently validated" not in config["validation_status"].lower()
     assert manifest["validation_report"] == str(report_path.resolve())
+
+
+def test_app_cache_hit_reads_saved_screening_artifacts_only(tmp_path, monkeypatch) -> None:
+    """A complete core run cache is loaded without calling screen or pipeline stages."""
+    from unittest.mock import Mock
+
+    import app
+    import core.screen
+
+    parameters = {
+        "past_date": "2023-01-01", "current_date": "2026-01-01",
+        "selected_current_date": "2026-01-01", "same_season": False,
+        "transition_years": 2, "buffer_meters": 5_000, "dndvi": -0.15,
+        "dndbi": 0.10, "robust_mad": False, "medium_threshold": 40,
+        "high_threshold": 70, "samples": 5_000, "scale_meters": 30,
+        "synthetic": True, "include_osm_roads": True, "official_esz_path": "",
+        "data_mode": "synthetic", "precomputed_directory": "",
+    }
+    cache_directory = tmp_path / "cache"
+    monkeypatch.setattr(app, "CACHE_DIR", cache_directory)
+    run_directory = cache_directory / "runs" / _parameter_hash(parameters)
+    bundle = generate_synthetic_bundle(run_directory / "input", PipelineSettings(scale_meters=30))
+    screening = run_screening(bundle.stack_path, parameters["dndvi"], parameters["dndbi"], min_patch_pixels=1)
+    screening_directory = run_directory / "screening"
+    save_screening_artifacts(screening, screening_directory)
+    export_screening_vectors(screening, screening_directory)
+    model_directory = run_directory / "model"
+    model_directory.mkdir(parents=True, exist_ok=True)
+    (model_directory / "model_metrics.json").write_text(json.dumps({"feature_names": ["fixture"]}), encoding="utf-8")
+    (model_directory / "feature_importance.json").write_text("[]", encoding="utf-8")
+    (model_directory / "high_susceptibility_zones.geojson").write_text(
+        '{"type":"FeatureCollection","features":[]}', encoding="utf-8",
+    )
+    for name in (
+        "change_susceptibility.tif", "random_forest.joblib", "model_artifact_metadata.json",
+        "susceptibility_uncertainty.tif", "rank_uncertainty_bivariate.tif",
+    ):
+        (model_directory / name).write_bytes(b"artifact fixture")
+    (run_directory / "run_config.json").write_text("{}", encoding="utf-8")
+    (run_directory / "run_manifest.json").write_text("{}", encoding="utf-8")
+
+    run_pipeline_mock = Mock(side_effect=AssertionError("cache hit must not execute the pipeline"))
+    screening_mock = Mock(side_effect=AssertionError("cache hit must not run screening"))
+    monkeypatch.setattr(app, "run_pipeline", run_pipeline_mock)
+    monkeypatch.setattr(core.screen, "run_screening", screening_mock)
+    loaded_bundle, probability_path, metrics, importance, loaded_screening = _run_or_load(parameters, "fixture-project")
+
+    assert loaded_bundle.stack_path == bundle.stack_path
+    assert probability_path == model_directory / "change_susceptibility.tif"
+    assert metrics["feature_names"] == ["fixture"]
+    assert importance == []
+    assert loaded_screening.valid_mask.shape == screening.valid_mask.shape
+    run_pipeline_mock.assert_not_called()
+    screening_mock.assert_not_called()
 
 
 def test_validation_report_known_area_adjusted_example(tmp_path) -> None:

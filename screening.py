@@ -46,6 +46,70 @@ class ScreeningResult:
     threshold_mode: str = "fixed"
 
 
+def save_screening_artifacts(result: ScreeningResult, directory: Path) -> Path:
+    """Persist screening arrays needed by artifact-only dashboard rendering."""
+    directory = Path(directory)
+    directory.mkdir(parents=True, exist_ok=True)
+    output_path = directory / "screening_arrays.npz"
+    arrays = {
+        "ndvi_past": result.ndvi_past,
+        "ndvi_present": result.ndvi_present,
+        "ndbi_past": result.ndbi_past,
+        "ndbi_present": result.ndbi_present,
+        "dndvi": result.dndvi,
+        "dndbi": result.dndbi,
+        "vegetation_loss_mask": result.vegetation_loss_mask,
+        "new_built_up_mask": result.new_built_up_mask,
+        "valid_mask": result.valid_mask,
+        "effective_dndvi_threshold": np.asarray(result.effective_dndvi_threshold),
+        "effective_dndbi_threshold": np.asarray(result.effective_dndbi_threshold),
+        "threshold_mode": np.asarray(result.threshold_mode),
+    }
+    with atomic_path(output_path) as temporary, temporary.open("wb") as stream:
+        np.savez_compressed(stream, **arrays)
+    return output_path
+
+
+def load_screening_artifacts(stack_path: Path, directory: Path) -> ScreeningResult:
+    """Rehydrate screening values from files produced by the core pipeline."""
+    directory = Path(directory)
+    arrays_path = directory / "screening_arrays.npz"
+    loss_path, built_path = directory / "vegetation_loss.geojson", directory / "new_built_up.geojson"
+    missing = [path.name for path in (arrays_path, loss_path, built_path) if not path.is_file()]
+    if missing:
+        raise FileNotFoundError("Missing core screening artifacts: " + ", ".join(missing))
+    with rasterio.open(Path(stack_path)) as dataset:
+        if dataset.crs is None:
+            raise ValueError("aoi_stack.tif has no CRS; cached screening cannot be loaded safely.")
+        transform, crs, shape_ = dataset.transform, dataset.crs, (dataset.height, dataset.width)
+    with np.load(arrays_path, allow_pickle=False) as saved:
+        expected = ("ndvi_past", "ndvi_present", "ndbi_past", "ndbi_present", "dndvi", "dndbi",
+                    "vegetation_loss_mask", "new_built_up_mask", "valid_mask")
+        if any(name not in saved for name in expected):
+            raise ValueError(f"Cached screening arrays are missing one of: {', '.join(expected)}.")
+        values = {name: saved[name] for name in expected}
+        if any(value.shape != shape_ for value in values.values()):
+            raise ValueError("Cached screening arrays do not match the input raster grid.")
+        dndvi_threshold = float(saved["effective_dndvi_threshold"])
+        dndbi_threshold = float(saved["effective_dndbi_threshold"])
+        threshold_mode = str(saved["threshold_mode"])
+    loss = gpd.read_file(loss_path)
+    built = gpd.read_file(built_path)
+    if loss.crs is None or built.crs is None:
+        raise ValueError("Cached screening GeoJSON artifacts must include a CRS.")
+    return ScreeningResult(
+        ndvi_past=values["ndvi_past"], ndvi_present=values["ndvi_present"],
+        ndbi_past=values["ndbi_past"], ndbi_present=values["ndbi_present"],
+        dndvi=values["dndvi"], dndbi=values["dndbi"],
+        vegetation_loss_mask=values["vegetation_loss_mask"].astype(bool),
+        new_built_up_mask=values["new_built_up_mask"].astype(bool),
+        valid_mask=values["valid_mask"].astype(bool), transform=transform, crs=crs,
+        vegetation_loss=loss.to_crs(crs), new_built_up=built.to_crs(crs),
+        effective_dndvi_threshold=dndvi_threshold, effective_dndbi_threshold=dndbi_threshold,
+        threshold_mode=threshold_mode,
+    )
+
+
 @dataclass
 class PersistenceResult:
     """Retrospective persistence masks and diagnostics from annual composites."""

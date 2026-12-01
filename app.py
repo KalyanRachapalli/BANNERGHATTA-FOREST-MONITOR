@@ -36,25 +36,18 @@ from config import (
 )
 from core import RunSettings, run_pipeline
 from field_exports import (
-    enrich_patrol_zones,
     patrol_brief_pdf,
     zones_to_gpx,
     zones_to_kml,
 )
 from gee_pipeline import EarthEngineSetupError, seasonal_offset_days
-from ml_model import vectorize_high_zones
 from run_metadata import (
     add_csv_provenance,
     csv_provenance_comment,
     tag_run_artifact,
     update_validation_status,
-    write_run_metadata,
 )
-from screening import (
-    compare_hansen_reference,
-    export_persistence_diagnostics,
-    run_screening,
-)
+from screening import load_screening_artifacts
 from synthetic_data import (
     ArtifactBundle,
     artifact_bundle,
@@ -124,7 +117,7 @@ def _parameter_hash(parameters: dict[str, Any]) -> str:
     """Produce a stable key for all upstream inputs that require a new model run."""
     # Invalidate prior bundles when the artifact/model pipeline changes while
     # preserving stable cache reuse for runs on the same implementation.
-    cache_parameters = {key: value for key, value in parameters.items() if key not in {"medium_threshold", "high_threshold"}}
+    cache_parameters = {key: value for key, value in parameters.items() if key != "medium_threshold"}
     text = f"pipeline-{PIPELINE_SCHEMA_VERSION}:{DATASET_VERSION_KEY}:" + json.dumps(cache_parameters, sort_keys=True, separators=(",", ":"))
     return hashlib.sha256(text.encode("utf-8")).hexdigest()[:16]
 
@@ -140,8 +133,30 @@ def _analysis_boundary_rows(boundaries: gpd.GeoDataFrame) -> gpd.GeoDataFrame:
 
 
 def _pipeline_paths(run_directory: Path) -> tuple[Path, Path, Path]:
-    """Return standard result paths beneath an individual cached run directory."""
-    return run_directory / "outputs", run_directory / "outputs" / "change_susceptibility.tif", run_directory / "outputs" / "model_metrics.json"
+    """Return result paths written by the shared core pipeline."""
+    model_directory = run_directory / "model"
+    return model_directory, model_directory / "change_susceptibility.tif", model_directory / "model_metrics.json"
+
+
+def _required_run_artifacts(run_directory: Path) -> tuple[Path, ...]:
+    """List artifacts required before the app can render a completed core run."""
+    bundle = artifact_bundle(Path(run_directory) / "input")
+    screening_directory = Path(run_directory) / "screening"
+    model_directory, probability_path, metrics_path = _pipeline_paths(Path(run_directory))
+    return (
+        bundle.stack_path, bundle.boundaries_path, bundle.roads_path, bundle.rainfall_path,
+        screening_directory / "screening_arrays.npz",
+        screening_directory / "vegetation_loss.geojson",
+        screening_directory / "new_built_up.geojson",
+        model_directory / "high_susceptibility_zones.geojson",
+        model_directory / "feature_importance.json",
+        model_directory / "random_forest.joblib",
+        model_directory / "model_artifact_metadata.json",
+        model_directory / "susceptibility_uncertainty.tif",
+        model_directory / "rank_uncertainty_bivariate.tif",
+        metrics_path, probability_path,
+        Path(run_directory) / "run_config.json", Path(run_directory) / "run_manifest.json",
+    )
 
 
 def _run_or_load(parameters: dict[str, Any], gee_project_id: str) -> tuple[ArtifactBundle, Path, dict[str, Any], list[dict[str, Any]], Any]:
@@ -152,7 +167,8 @@ def _run_or_load(parameters: dict[str, Any], gee_project_id: str) -> tuple[Artif
     official_esz_path = Path(parameters["official_esz_path"]) if parameters.get("official_esz_path") else None
     settings = PipelineSettings(gee_project_id=gee_project_id, scale_meters=int(parameters["scale_meters"]),
                                 official_esz_path=official_esz_path)
-    if not probability_path.exists() or not metrics_path.exists():
+    screening_directory = run_directory / "screening"
+    if not all(path.is_file() for path in _required_run_artifacts(run_directory)):
         run_directory.mkdir(parents=True, exist_ok=True)
         data_mode = parameters.get("data_mode", "synthetic")
         result = run_pipeline(RunSettings(
@@ -169,49 +185,33 @@ def _run_or_load(parameters: dict[str, Any], gee_project_id: str) -> tuple[Artif
             precomputed_directory=Path(parameters["precomputed_directory"]) if parameters.get("precomputed_directory") else None,
         ))
         return result.bundle, result.model.probability_path, result.model.metrics, result.model.feature_importance, result.screening
-    screening = run_screening(bundle.stack_path, float(parameters["dndvi"]), float(parameters["dndbi"]),
-                              robust_mad=bool(parameters.get("robust_mad", False)))
-    baseline_year = date.fromisoformat(parameters["past_date"]).year
-    comparison_year = date.fromisoformat(parameters["current_date"]).year
-    if bundle.annual_directory.is_dir() and baseline_year < comparison_year:
-        export_persistence_diagnostics(screening, bundle.annual_directory, output_directory,
-                                       baseline_year, comparison_year,
-                                       minimum_observations=min(2, comparison_year - baseline_year),
-                                       dndvi_threshold=screening.effective_dndvi_threshold,
-                                       dndbi_threshold=screening.effective_dndbi_threshold,
-                                       rainfall_path=bundle.rainfall_path)
-    compare_hansen_reference(screening, bundle.hansen_2023_24_path, output_directory / "hansen_comparison.json")
+    try:
+        screening = load_screening_artifacts(bundle.stack_path, screening_directory)
+    except (OSError, ValueError):
+        result = run_pipeline(RunSettings(
+            pipeline=settings, output_directory=run_directory, mode=parameters.get("data_mode", "synthetic"),
+            past_date=parameters["past_date"], current_date=parameters["current_date"],
+            selected_current_date=parameters.get("selected_current_date"),
+            same_season=bool(parameters.get("same_season", False)),
+            dndvi=float(parameters["dndvi"]), dndbi=float(parameters["dndbi"]),
+            robust_mad=bool(parameters.get("robust_mad", False)),
+            medium_threshold=float(parameters["medium_threshold"]), high_threshold=float(parameters["high_threshold"]),
+            samples=int(parameters["samples"]), transition_years=int(parameters.get("transition_years", 2)),
+            include_osm_roads=bool(parameters.get("include_osm_roads", True)),
+            precomputed_directory=Path(parameters["precomputed_directory"]) if parameters.get("precomputed_directory") else None,
+        ))
+        return result.bundle, result.model.probability_path, result.model.metrics, result.model.feature_importance, result.screening
     importance_path = output_directory / "feature_importance.json"
     metrics = json.loads(metrics_path.read_text(encoding="utf-8"))
     importance = json.loads(importance_path.read_text(encoding="utf-8")) if importance_path.exists() else []
-    write_run_metadata(run_directory, parameters, bundle, screening, settings)
     return bundle, probability_path, metrics, importance, screening
 
 
-def _refresh_high_zones(probability_path: Path, output_directory: Path, high_threshold: float) -> gpd.GeoDataFrame:
-    """Re-vectorize high zones only; this intentionally never retrains the model."""
-    zones = vectorize_high_zones(probability_path, high_threshold=high_threshold)
-    run_directory = Path(output_directory).parent
-    input_directory = run_directory / "input"
-    zones = enrich_patrol_zones(
-        zones,
-        input_directory / "osm_roads.geojson",
-        input_directory / "aoi_boundaries.geojson",
-    )
-    output_path = output_directory / "high_susceptibility_zones.geojson"
-    with atomic_path(output_path) as temporary:
-        zones.to_crs("EPSG:4326").to_file(temporary, driver="GeoJSON")
-    tag_run_artifact(output_path, output_directory.parent)
-    return zones
-
-
-def _cached_high_zones(probability_path: Path, output_directory: Path, high_threshold: float) -> gpd.GeoDataFrame:
-    """Reuse high-zone vectors across reruns unless raster or cutoff changed."""
-    key = (str(probability_path), float(high_threshold))
-    cache = st.session_state.setdefault("high_zones_cache", {})
-    if key not in cache:
-        cache[key] = _refresh_high_zones(probability_path, output_directory, float(high_threshold))
-    return cache[key]
+def _load_high_zone_artifact(path: Path) -> gpd.GeoDataFrame:
+    """Read the high-zone vector saved by the core model stage."""
+    if not Path(path).is_file():
+        raise FileNotFoundError(f"Core pipeline artifact is missing: {path}")
+    return gpd.read_file(path)
 
 
 def _classified_overlay(probability_path: Path, medium_threshold: float, high_threshold: float, max_dimension: int = 1_400) -> tuple[np.ndarray, list[list[float]]]:
@@ -512,6 +512,11 @@ def main() -> None:
     parameters = {"past_date": past_date.isoformat(), "current_date": effective_comparison_date.isoformat(), "selected_current_date": comparison_date.isoformat(), "same_season": same_season, "transition_years": transition_years, "buffer_meters": 5_000, "dndvi": dndvi, "dndbi": dndbi, "robust_mad": robust_mad, "medium_threshold": medium_threshold, "high_threshold": high_threshold, "samples": int(samples), "scale_meters": scale, "synthetic": synthetic, "include_osm_roads": include_osm_roads, "official_esz_path": official_esz_path, "data_mode": "synthetic" if synthetic else ("precomputed" if data_mode == "Precomputed local bundle" else "live"), "precomputed_directory": precomputed_directory}
     state_key = "active_run"
     state_hash = _parameter_hash(parameters)
+    active_run = st.session_state.get(state_key)
+    if active_run is not None and active_run[0] == state_hash:
+        active_run_directory = Path(active_run[2]).parent.parent
+        if not all(path.is_file() for path in _required_run_artifacts(active_run_directory)):
+            run_requested = True
     if run_requested:
         try:
             with st.spinner("Building input data and training the spatial model…"):
@@ -531,6 +536,7 @@ def main() -> None:
     _, bundle, probability_path, metrics, importance, screening = st.session_state[state_key]
     output_directory = probability_path.parent
     run_directory = output_directory.parent
+    screening_directory = run_directory / "screening"
     model_path = output_directory / "random_forest.joblib"
     model_metadata_path = output_directory / "model_artifact_metadata.json"
     artifact_metadata: dict[str, Any] = {}
@@ -565,7 +571,7 @@ def main() -> None:
         f"5 km analytical buffer proxy · {validation_text}"
     )
     try:
-        high_zones = _cached_high_zones(probability_path, output_directory, float(high_threshold))
+        high_zones = _load_high_zone_artifact(output_directory / "high_susceptibility_zones.geojson")
     except (ValueError, OSError) as exc:
         st.error(f"High-zone classification could not be refreshed: {exc}")
         return
@@ -775,7 +781,7 @@ def main() -> None:
         st.caption(f"Sentinel-2 comparison · {parameters['past_date']} vs {parameters['current_date']} · {scale} m analysis grid")
         st.caption("The map, change polygons, area summary, and downloads use these comparison dates. Live imagery adaptively widens 31→61→91 days; demo mode uses illustrative synthetic imagery.")
         st.write("Red outlines mark candidate vegetation loss. Amber outlines mark candidate built-up or quarrying change. Seasonal dryness, fire, shadows, and quarrying can also cause changes.")
-        hansen_path = output_directory / "hansen_comparison.json"
+        hansen_path = screening_directory / "hansen_comparison.json"
         if hansen_path.is_file():
             try:
                 hansen = json.loads(hansen_path.read_text(encoding="utf-8"))
@@ -791,7 +797,7 @@ def main() -> None:
             {"Change type": "Candidate vegetation loss", "Area (ha)": round(loss_ha, 2), "Polygons": len(screening.vegetation_loss)},
             {"Change type": "Candidate built-up / quarrying", "Area (ha)": round(built_ha, 2), "Polygons": len(screening.new_built_up)},
         ]), hide_index=True, use_container_width=True)
-        persistence_path = output_directory / "persistence_summary.json"
+        persistence_path = screening_directory / "persistence_summary.json"
         if persistence_path.is_file():
             try:
                 persistence = json.loads(persistence_path.read_text(encoding="utf-8"))
@@ -811,7 +817,7 @@ def main() -> None:
                     st.info("Annual persistence unavailable: required year composites are missing.")
             except (OSError, KeyError, json.JSONDecodeError, TypeError) as exc:
                 st.warning(f"Persistence diagnostics could not be displayed: {exc}")
-        sensitivity_path = output_directory / "threshold_sensitivity.json"
+        sensitivity_path = screening_directory / "threshold_sensitivity.json"
         if sensitivity_path.is_file():
             with st.expander("Threshold sensitivity (exploratory MAD sweep)"):
                 try:
@@ -827,7 +833,7 @@ def main() -> None:
             st.caption("Cause labels use NDVI/NDBI thresholds only. Fire, drought, construction, and quarrying need independent evidence to distinguish.")
         st.download_button("Download change summary CSV", _change_summary_csv(screening, run_config), "change_summary.csv", "text/csv")
         for label, filename in (("Vegetation change GeoJSON", "vegetation_loss.geojson"), ("Built-up change GeoJSON", "new_built_up.geojson")):
-            path = output_directory / filename
+            path = screening_directory / filename
             if path.exists():
                 st.download_button(f"Download {label}", path.read_bytes(), filename, "application/geo+json", key=f"download_{filename}")
     with tabs[2]:

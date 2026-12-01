@@ -14,6 +14,8 @@ from streamlit.testing.v1 import AppTest
 import config
 import core
 from config import PipelineSettings
+from field_exports import enrich_patrol_zones
+from ml_model import vectorize_high_zones
 from run_metadata import write_run_metadata
 from screening import run_screening
 from synthetic_data import generate_synthetic_bundle
@@ -53,6 +55,10 @@ def test_streamlit_synthetic_tabs_render_without_exceptions(tmp_path, monkeypatc
             bivariate_profile.update(dtype="uint8", nodata=255)
             with rasterio.open(bivariate_path, "w", **bivariate_profile) as target:
                 target.write(np.where(valid, 1, 255).astype("uint8"), 1)
+        high_zones = enrich_patrol_zones(
+            vectorize_high_zones(probability_path), bundle.roads_path, bundle.boundaries_path,
+        )
+        high_zones.to_crs("EPSG:4326").to_file(output / "high_susceptibility_zones.geojson", driver="GeoJSON")
         metrics = {
             "feature_names": ["fixture_feature"], "spatial_cv": {}, "separate_domain_models": {},
             "model_comparisons": {}, "temporal_evaluation": None,
