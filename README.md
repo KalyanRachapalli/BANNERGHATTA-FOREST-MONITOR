@@ -1,0 +1,113 @@
+# Satellite-Based Forest Encroachment Screening & Susceptibility Mapping for Bannerghatta National Park
+
+This Python application screens paired Sentinel-2 dry-season composites for **Vegetation Loss / Land-Cover Change** and produces a relative **Change Susceptibility** map. The positive class includes possible human-driven conversion as well as fire scars, drought stress, seasonal leaf-drop in dry deciduous forest, and quarrying. It is designed as a decision-support screen, not a legal determination.
+
+## What it produces
+
+- `aoi_stack.tif`: aligned 8-band float32 EPSG:32643 raster stack.
+- `aoi_boundaries.geojson`: park boundary plus the **5 km Analytical Buffer (ESZ Proxy)**.
+- `osm_roads.geojson`: cached OSM road geometries padded beyond the analysis extent.
+- `rainfall_context.json`: six-month CHIRPS totals and drought-confounding flag.
+- `annual_composites/annual_YYYY.tif` and `annual_coverage.json`: aligned January–April 2016–2026 sidecars and exact per-year Sentinel-2 SR/TOA scene and pixel coverage; these do not change the eight-band `aoi_stack.tif` contract.
+- `data_quality.tif`: per-pixel clear-observation counts, low-coverage masks, and the adaptive 31/61/91-day window selected for each comparison date.
+- screening GeoJSON layers, an empirical 0–100 relative percentile-rank GeoTIFF (not probability), high-zone GeoJSON, a saved Random Forest plus metadata, spatial-validation metrics, and feature-importance JSON/CSV.
+- Dashboard downloads for vegetation-loss candidates, new built-up candidates, high-susceptibility zones, and a per-polygon CSV summary. Patrol zones also include centroid distance to the current OSM roads and the analytical-buffer edge, with KML polygons, GPX centroid waypoints, and a one-page PDF brief for field review.
+- Usable imagery coverage, measured within the analytical buffer using pixels with all six reflectance bands valid across both seasonal periods. Masked pixels are **unknown**, not evidence of no change.
+
+## Setup
+
+### Windows: recommended Conda route
+
+Rasterio and GeoPandas native dependencies are generally simplest through Conda on Windows.
+
+```powershell
+conda env create -f environment.yml
+conda activate satellite-change-screening
+```
+
+### Linux: virtual environment route
+
+```bash
+python3 -m venv .venv
+source .venv/bin/activate
+python -m pip install --upgrade pip
+pip install -r requirements.txt
+```
+
+On Windows with a virtual environment, activate using `.venv\Scripts\Activate.ps1` before installing requirements.
+
+## Running the dashboard
+
+For live satellite data, authenticate Earth Engine once and provide a Google Cloud project that can use Earth Engine.
+
+```bash
+earthengine authenticate
+```
+
+PowerShell:
+
+```powershell
+$env:GEE_PROJECT_ID = "your-google-cloud-project-id"
+streamlit run app.py
+```
+
+Bash:
+
+```bash
+export GEE_PROJECT_ID="your-google-cloud-project-id"
+streamlit run app.py
+```
+
+Select **Offline synthetic demo**, **Live Earth Engine**, or **Precomputed local bundle** in the sidebar. Synthetic mode is fully offline and uses illustrative inputs. Precomputed mode loads a validated local bundle with no Earth Engine login; it requires the four contract files in one folder. Live mode uses Earth Engine and OSM.
+
+## Analytical scope
+
+The buffer shown in the interface is a **5 km Analytical Buffer (ESZ Proxy)**. It is a geometric analysis convenience and is not the legally notified MoEFCC boundary. Results should be reviewed with official boundaries and field verification.
+
+The historical screening lets the user compare any two dates from the most recent ten years. Live Sentinel-2 imagery is composited around each selected date, expanding from 31 to 61 to 91 days; pixels with fewer than three clear observations remain masked and are identified in `data_quality.tif`. Optional same-season mode aligns the second date to the first date's month and day. Its default thresholds are configurable and should be treated as starting values, then evaluated against independent reference labels. The minimum patch area is 0.25 ha (converted to pixels for the selected grid resolution). Sentinel-2 change candidates may reflect fire, drought, dry-season leaf drop, quarrying, or other land-cover changes; they are not automatically encroachment findings.
+
+The current Random Forest remains a **relative spatial susceptibility** model; its scores are not a validated future forecast. Temporal evaluation lets the user choose 1-, 2-, or 3-year transition lengths while holding out the 2023→2026 period. Training labels end by 2020, validation labels cover 2021–2022, and test labels cover 2023–2026; there is no extra full-year gap between these periods. `feature_policy.py` enforces that every dated predictor ends strictly before its transition baseline (`t0`). The exact eligible pairs are listed independently for SR-only and SR+TOA variants. With fewer than three eligible training pairs, temporal metrics are marked exploratory; spatial block CV remains the primary evidence. Temporal predictors use baseline-only spectral indices and timeless terrain/analysis geometry. The spatial-CV model uses the current OSM road layer. Road distance is excluded from temporal models because the available OSM layer has no historical date and could leak future road construction into older labels. Label-period deltas and features derived from the current comparison stack are excluded from temporal predictors. `temporal_evaluation.json` records each feature period and pair eligibility. Neither susceptibility scores nor the temporal check is presented as a validated forecast.
+
+The current-window spatial model uses road distance when enabled, forest-edge and built-up proximity, analysis-buffer-edge distance, slope, and historical-clearing proximity. The app includes a no-roads ablation and a forest-edge-only comparison. Temporal evaluation uses pre-label baseline NDVI/NDBI plus static terrain and geometry predictors, but excludes current road distance and spectral deltas used to create labels. All annual composites share the configured CRS, scale, and AOI grid. SR is preferred where valid and harmonized TOA fills remaining pixels; annual coverage and temporal results are sidecars.
+
+Every trained spatial model is saved as `random_forest.joblib`, with feature order, training-array hash, scikit-learn version, and model parameters in `model_artifact_metadata.json`. Cached Earth Engine TIFF tiles are rechecked for non-empty, non-constant reflectance before reuse and normalized to clean multiband GeoTIFF metadata. A live stack health report is included in the run manifest.
+
+## Validation and interpretation
+
+The dashboard reports spatial cross-validation metrics, feature importance, rainfall context, and valid imagery coverage so users can judge data limitations. These metrics characterize the current labels and spatial split; they do not replace field checks or temporal validation. Low usable coverage, materially different rainfall between periods, or sparse spatial blocks should be reported as limitations in any results or presentation. Map scores are transformed to empirical percentile ranks because balanced training samples do not support calibrated landscape probabilities. Field exports are prioritization aids; road distance uses a current OSM snapshot and the boundary distance refers to the 5 km proxy.
+
+### Independent reviewer assessment
+
+The Change screening tab can create a reproducible stratified random sample in five groups: candidate vegetation loss, candidate built-up, unflagged pixels near flagged pixels or roads, other unflagged pixels, and low-coverage pixels. Low coverage stays as a separate **unclassified** stratum; it is not counted as no change. Download the sample CSV or GeoJSON together with `validation_sample_design.json`, review the points against independent dated imagery or field evidence, and upload the completed labels plus the matching design sidecar. The report gives per-class precision (user's accuracy), recall (producer's accuracy), F1, stratified area-adjusted class-area and overall-accuracy estimates, and confidence intervals. It presents `unsure` labels excluded, treated as change, and treated as no change. The dashboard says **“Change map not independently validated”** until completed labels have been reported. See [VALIDATION_REVIEW_GUIDE.md](VALIDATION_REVIEW_GUIDE.md). Reviewer results do not establish legal encroachment or validate a future forecast.
+
+### Reproducibility metadata
+
+Each app or CLI run writes `run_config.json` and `run_manifest.json` beside its outputs. They record selected and actual dates, adaptive composite windows and coverage summaries, thresholds, masks, warning flags, seeds, source dataset identifiers, installed package versions, Git revision when available, validation status, and artifact hashes. GeoJSON properties, CSV comment headers, and GeoTIFF tags carry the disclaimer, run mode, comparison dates, analytical-buffer proxy wording, and validation status. The core `aoi_stack.tif` remains eight bands. A GitHub Actions workflow runs the offline tests and synthetic verification pipeline on pushes and pull requests.
+
+## Memory and scale
+
+Distance transforms are memory-intensive: a 10 m analysis grid can contain many millions of cells and several float arrays exist during driver assembly. `MAX_DISTANCE_GRID_PIXELS` in `config.py` protects the process. When it is exceeded, rebuild the input at the configured 20 m fallback scale (or select 20 m or 30 m in the dashboard); this reduces memory demand substantially. Raster display is separately downsampled and does not change analysis values.
+
+## Tests
+
+After installing dependencies, run the offline test suite:
+
+```bash
+pytest -q
+```
+
+Tests do not make network calls or require Earth Engine credentials. They cover index math, threshold cleanup, projected area calculation, Sentinel-2 SCL mask logic, temporal feature leakage checks, stratified reviewer-sample design and area weights, known area-adjustment calculations, metadata tagging, and the synthetic model pipeline.
+
+## Disclaimer
+
+> This is a satellite-based screening and susceptibility aid. Detected changes include vegetation loss from fire, drought, seasonal leaf-drop, and quarrying, and are not confirmed encroachment. Results must be verified through ground truthing or official survey before any enforcement action. The 5 km boundary is an analytical ESZ proxy and not the legally notified MoEFCC ESZ.
+
+## Remaining evidence gaps
+
+- The 2023–2024 Hansen comparison is a dataset-agreement check, not independent ground truth. On the current live 20 m screening labels it has full raster coverage, 90.5% overall agreement, 1.8% precision and 57.5% recall against Hansen's loss-year codes. The high agreement is dominated by no-loss pixels; the low precision and differing definitions/date windows limit interpretation.
+- Cause fields are explicitly low confidence. Persistence and rainfall are recorded, but FIRMS fire detections and a B12-based dNBR/quarry check are not connected, so fire, drought, clearing, and quarrying cannot be reliably separated.
+- The official ESZ uploader is available for live runs, but no legally notified GeoJSON was supplied or verified. The 5 km proxy remains the default.
+- Temporal model tests are exploratory with two eligible training pairs. In the latest live 20 m run, the held-out temporal ROC-AUC is 0.497 with SR+TOA and 0.489 with SR-only, effectively random. Spatial holdout ROC-AUC is 0.749 and top-5/10/20% capture is 8.6/18.0/32.4% versus random 5/10/20%, but these test labels are generated by the screening rules and are not independent reference events.
+- The shared `core.run_pipeline(settings)` is used by the CLI and by the app when producing a new run. The app still performs some cache-hit screening and high-zone refresh work while rendering; it is not yet a strictly read-only artifact viewer.
+
+`SUMMARY.md` is the consolidated implementation ledger for the earlier plan, summary, and changelog; `PLAN.md` and `CHANGELOG.md` were merged into it.
