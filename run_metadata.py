@@ -248,7 +248,20 @@ def write_run_metadata(
     except (OSError, json.JSONDecodeError):
         rainfall_context = {"status": "unavailable"}
     low_pct = max(float(quality.get("first_low_coverage_percent", 0)), float(quality.get("second_low_coverage_percent", 0)))
-    official_esz = getattr(settings, "official_esz_path", None) is not None
+    boundary_names: set[str] = set()
+    try:
+        boundary_frame = gpd.read_file(bundle.boundaries_path)
+        if "name" in boundary_frame:
+            boundary_names = set(boundary_frame["name"].astype(str))
+    except (OSError, ValueError):
+        boundary_names = set()
+    official_esz = "official_esz_boundary" in boundary_names
+    official_esz_path = getattr(settings, "official_esz_path", None)
+    official_esz_sha256 = (
+        _sha256(Path(official_esz_path))
+        if official_esz and official_esz_path is not None and Path(official_esz_path).is_file()
+        else None
+    )
     thresholds = {"dndvi": float(parameters.get("dndvi", -0.15)), "dndbi": float(parameters.get("dndbi", 0.10)),
                   "medium_risk_percent": float(parameters.get("medium_threshold", 40)), "high_risk_percent": float(parameters.get("high_threshold", 70))}
     actual_dates = {"first": past_text, "second": actual_current}
@@ -292,6 +305,7 @@ def write_run_metadata(
         "boundary": {"source": "user-supplied official ESZ GeoJSON" if official_esz else "WCMC/WDPA/current/polygons + analytical buffer",
                      "analysis_buffer_m": int(settings.buffer_meters) if not official_esz else None,
                      "official_esz_mask_applied": official_esz,
+                     "official_esz_sha256": official_esz_sha256,
                      "wording": "Official ESZ boundary mask applied from supplied GeoJSON." if official_esz else BOUNDARY_NOTE},
         "grid": {"crs": settings.target_crs, "scale_m": int(settings.scale_meters), "nodata": float(settings.nodata)},
         "random_seeds": {"model": 42, "review_sample_default": 42},
@@ -361,11 +375,12 @@ def write_run_metadata(
         add_csv_provenance(csv_path, config)
     records = _artifact_records([
         path for path in run_directory.rglob("*")
-        if path.is_file() and path.name not in {"run_config.json", "run_manifest.json"}
+        if path.is_file() and path.name not in {"run_config.json", "run_manifest.json", "run_metadata.json"}
     ])
     manifest["artifacts"] = records
     _write_json_atomic(run_directory / "run_config.json", config)
     _write_json_atomic(run_directory / "run_manifest.json", manifest)
+    _write_json_atomic(run_directory / "run_metadata.json", config)
     return run_directory / "run_config.json", run_directory / "run_manifest.json"
 
 
@@ -384,6 +399,7 @@ def update_validation_status(run_directory: Path, status: str, report_path: Path
     if report_path:
         manifest["validation_report"] = str(Path(report_path).resolve())
     _write_json_atomic(config_path, config)
+    _write_json_atomic(root / "run_metadata.json", config)
     tags = _provenance(config)
     _tag_geojson(list(root.rglob("*.geojson")), tags)
     _tag_geotiffs(list(root.rglob("*.tif")), tags)
@@ -391,6 +407,6 @@ def update_validation_status(run_directory: Path, status: str, report_path: Path
         add_csv_provenance(csv_path, config)
     manifest["artifacts"] = _artifact_records([
         path for path in root.rglob("*")
-        if path.is_file() and path.name not in {"run_config.json", "run_manifest.json"}
+        if path.is_file() and path.name not in {"run_config.json", "run_manifest.json", "run_metadata.json"}
     ])
     _write_json_atomic(manifest_path, manifest)

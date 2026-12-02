@@ -37,6 +37,7 @@ from config import (
     TEMPORAL_START_YEAR,
     PipelineSettings,
 )
+from esz_boundary import validate_esz_geojson
 from synthetic_data import BAND_DESCRIPTIONS, ArtifactBundle, artifact_bundle
 
 LOGGER = logging.getLogger(__name__)
@@ -180,23 +181,19 @@ def _load_boundaries(ee: Any, settings: PipelineSettings, bundle: ArtifactBundle
     # ``FeatureCollection.union`` is the supported way to dissolve all matched
     # protected-area geometries into one feature before extracting its geometry.
     park = candidates.union().geometry()
+    park_geojson = park.getInfo()
+    park_geometry = shape(park_geojson)
     official_geometry = None
     if settings.official_esz_path is not None:
-        official = gpd.read_file(settings.official_esz_path)
-        if official.crs is None or official.empty:
-            raise ValueError("Uploaded official ESZ GeoJSON must contain polygon features with a CRS.")
-        official = official.to_crs(DISPLAY_CRS)
-        official_geometry = official.geometry.union_all()
-        if official_geometry.is_empty or official_geometry.geom_type not in {"Polygon", "MultiPolygon"}:
-            raise ValueError("Uploaded official ESZ GeoJSON must dissolve to a polygon or multipolygon.")
         try:
-            official_geometry = official_geometry.make_valid()
-        except AttributeError:
-            pass
+            official = validate_esz_geojson(settings.official_esz_path, park_geometry)
+            official_geometry = official.to_crs(DISPLAY_CRS).geometry.iloc[0]
+        except (OSError, TypeError, ValueError) as exc:
+            LOGGER.warning("Official ESZ rejected; using the 5 km analytical proxy: %s", exc)
+    if official_geometry is not None:
         analytical = ee.Geometry(mapping(official_geometry))
     else:
         analytical = park.buffer(settings.buffer_meters)
-    park_geojson = park.getInfo()
     analytical_geojson = analytical.getInfo()
     boundary_name = "official_esz_boundary" if official_geometry is not None else "analytical_buffer_5km"
     frame = gpd.GeoDataFrame({"name": ["park_boundary", boundary_name]}, geometry=[shape(park_geojson), shape(analytical_geojson)], crs=DISPLAY_CRS)

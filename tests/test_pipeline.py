@@ -22,6 +22,7 @@ from app import (
     _usable_coverage_percent,
 )
 from config import RASTER_NODATA, PipelineSettings
+from esz_boundary import validate_esz_geojson
 from feature_policy import assert_features_precede_labels, assert_features_precede_t0
 from gee_pipeline import (
     EarthEngineSetupError,
@@ -459,6 +460,7 @@ def test_app_cache_hit_reads_saved_screening_artifacts_only(tmp_path, monkeypatc
         (model_directory / name).write_bytes(b"artifact fixture")
     (run_directory / "run_config.json").write_text("{}", encoding="utf-8")
     (run_directory / "run_manifest.json").write_text("{}", encoding="utf-8")
+    (run_directory / "run_metadata.json").write_text("{}", encoding="utf-8")
 
     run_pipeline_mock = Mock(side_effect=AssertionError("cache hit must not execute the pipeline"))
     screening_mock = Mock(side_effect=AssertionError("cache hit must not run screening"))
@@ -473,6 +475,82 @@ def test_app_cache_hit_reads_saved_screening_artifacts_only(tmp_path, monkeypatc
     assert loaded_screening.valid_mask.shape == screening.valid_mask.shape
     run_pipeline_mock.assert_not_called()
     screening_mock.assert_not_called()
+
+
+def test_validate_official_esz_fixture_checks_crs_area_and_overlap(tmp_path) -> None:
+    """A plausible overlapping polygon is accepted and returned on the UTM grid."""
+    from shapely.geometry import box
+
+    park = gpd.GeoDataFrame(geometry=[box(770_000, 1_417_000, 772_000, 1_419_000)], crs="EPSG:32643")
+    esz = gpd.GeoDataFrame(geometry=[box(769_000, 1_416_000, 771_000, 1_418_000)], crs="EPSG:32643")
+    path = tmp_path / "valid_esz.geojson"
+    esz.to_crs("EPSG:4326").to_file(path, driver="GeoJSON")
+
+    validated = validate_esz_geojson(path, park, area_range_km2=(3.9, 4.1))
+
+    assert validated.crs.to_epsg() == 32643
+    assert validated["name"].iloc[0] == "official_esz_boundary"
+    assert np.isclose(validated.geometry.area.iloc[0] / 1_000_000, 4.0)
+
+
+def test_validate_official_esz_rejects_invalid_or_nonoverlapping_geometry(tmp_path) -> None:
+    from shapely.geometry import Polygon, box
+
+    park = gpd.GeoDataFrame(geometry=[box(770_000, 1_417_000, 772_000, 1_419_000)], crs="EPSG:32643")
+    nonoverlap = gpd.GeoDataFrame(geometry=[box(779_000, 1_417_000, 781_000, 1_419_000)], crs="EPSG:32643")
+    path = tmp_path / "nonoverlap.geojson"
+    nonoverlap.to_crs("EPSG:4326").to_file(path, driver="GeoJSON")
+    with pytest.raises(ValueError, match="does not overlap"):
+        validate_esz_geojson(path, park, area_range_km2=(3.9, 4.1))
+
+    invalid = gpd.GeoDataFrame(
+        geometry=[Polygon([(769_000, 1_416_000), (771_000, 1_418_000),
+                           (769_000, 1_418_000), (771_000, 1_416_000),
+                           (769_000, 1_416_000)])],
+        crs="EPSG:32643",
+    )
+    invalid_path = tmp_path / "invalid_esz.geojson"
+    invalid.to_crs("EPSG:4326").to_file(invalid_path, driver="GeoJSON")
+    with pytest.raises(ValueError, match="invalid geometry"):
+        validate_esz_geojson(invalid_path, park, area_range_km2=(0.1, 10))
+
+
+def test_validate_official_esz_rejects_missing_crs(tmp_path, monkeypatch) -> None:
+    from shapely.geometry import box
+
+    import esz_boundary
+
+    path = tmp_path / "missing_crs.geojson"
+    path.write_text("{}", encoding="utf-8")
+    no_crs = gpd.GeoDataFrame(geometry=[box(0, 0, 1, 1)], crs=None)
+    monkeypatch.setattr(esz_boundary.gpd, "read_file", lambda _path: no_crs)
+    park = gpd.GeoDataFrame(geometry=[box(0, 0, 1, 1)], crs="EPSG:32643")
+    with pytest.raises(ValueError, match="must declare its coordinate"):
+        validate_esz_geojson(path, park, area_range_km2=(0.0001, 1))
+
+
+def test_run_metadata_records_applied_official_esz_hash(tmp_path) -> None:
+    """Metadata records the full digest only when the saved mask is official."""
+    import hashlib
+
+    bundle = generate_synthetic_bundle(tmp_path / "input", PipelineSettings(scale_meters=30))
+    screening = run_screening(bundle.stack_path, min_patch_pixels=1)
+    boundaries = gpd.read_file(bundle.boundaries_path)
+    boundaries.loc[boundaries.name == "analytical_buffer_5km", "name"] = "official_esz_boundary"
+    boundaries.to_file(bundle.boundaries_path, driver="GeoJSON")
+    esz_path = tmp_path / "supplied_esz.geojson"
+    boundaries.loc[boundaries.name == "official_esz_boundary"].to_file(esz_path, driver="GeoJSON")
+    digest = hashlib.sha256(esz_path.read_bytes()).hexdigest()
+
+    config_path, _ = write_run_metadata(
+        tmp_path, {"mode": "synthetic", "past_date": "2023-01-01", "current_date": "2026-01-01"},
+        bundle, screening, PipelineSettings(scale_meters=30, official_esz_path=esz_path),
+    )
+    metadata = json.loads((tmp_path / "run_metadata.json").read_text(encoding="utf-8"))
+
+    assert metadata["boundary"]["official_esz_mask_applied"] is True
+    assert metadata["boundary"]["official_esz_sha256"] == digest
+    assert json.loads(config_path.read_text(encoding="utf-8"))["boundary"] == metadata["boundary"]
 
 
 def test_validation_report_known_area_adjusted_example(tmp_path) -> None:

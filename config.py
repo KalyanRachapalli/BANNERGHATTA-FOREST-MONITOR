@@ -10,6 +10,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 GEE_PROJECT_ID = os.environ.get("GEE_PROJECT_ID", "").strip()
+OFFICIAL_ESZ_PATH = Path(os.environ["OFFICIAL_ESZ_PATH"]).expanduser() if os.environ.get("OFFICIAL_ESZ_PATH", "").strip() else None
 PAST_START = "2023-01-01"
 PAST_END = "2023-04-30"
 PRESENT_START = "2026-01-01"
@@ -67,7 +68,7 @@ class PipelineSettings:
     target_crs: str = TARGET_CRS
     nodata: float = RASTER_NODATA
     use_drive_export: bool = False
-    official_esz_path: Path | None = None
+    official_esz_path: Path | None = OFFICIAL_ESZ_PATH
 
     def validated(self) -> PipelineSettings:
         """Validate values that affect spatial processing and return ``self``."""
@@ -77,6 +78,4 @@ class PipelineSettings:
             raise ValueError("Tile size and analytical buffer must be positive meters.")
         if self.nodata >= -1_000:
             raise ValueError("Raster nodata must remain a clearly out-of-range negative value.")
-        if self.official_esz_path is not None and not Path(self.official_esz_path).is_file():
-            raise FileNotFoundError(f"Official ESZ GeoJSON not found: {self.official_esz_path}")
         return self

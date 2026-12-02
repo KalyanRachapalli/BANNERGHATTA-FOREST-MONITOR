@@ -118,6 +118,9 @@ def _parameter_hash(parameters: dict[str, Any]) -> str:
     # Invalidate prior bundles when the artifact/model pipeline changes while
     # preserving stable cache reuse for runs on the same implementation.
     cache_parameters = {key: value for key, value in parameters.items() if key != "medium_threshold"}
+    official_path = parameters.get("official_esz_path")
+    if official_path and Path(official_path).is_file():
+        cache_parameters["official_esz_sha256"] = hashlib.sha256(Path(official_path).read_bytes()).hexdigest()
     text = f"pipeline-{PIPELINE_SCHEMA_VERSION}:{DATASET_VERSION_KEY}:" + json.dumps(cache_parameters, sort_keys=True, separators=(",", ":"))
     return hashlib.sha256(text.encode("utf-8")).hexdigest()[:16]
 
@@ -156,6 +159,7 @@ def _required_run_artifacts(run_directory: Path) -> tuple[Path, ...]:
         model_directory / "rank_uncertainty_bivariate.tif",
         metrics_path, probability_path,
         Path(run_directory) / "run_config.json", Path(run_directory) / "run_manifest.json",
+        Path(run_directory) / "run_metadata.json",
     )
 
 
@@ -459,7 +463,8 @@ def main() -> None:
         precomputed_directory = ""
         if data_mode == "Precomputed local bundle":
             precomputed_directory = st.text_input("Bundle folder", help="Folder containing aoi_stack.tif, aoi_boundaries.geojson, osm_roads.geojson, and rainfall_context.json.")
-        official_esz_path = ""
+        configured_esz = PipelineSettings().official_esz_path
+        official_esz_path = str(configured_esz) if configured_esz is not None else ""
         if data_mode == "Live Earth Engine":
             official_esz_upload = st.file_uploader("Official ESZ boundary GeoJSON (optional)", type=["geojson", "json"],
                                                      help="When supplied, this polygon replaces the 5 km proxy as the live analysis mask. Use the legally notified boundary file.")
@@ -471,6 +476,8 @@ def main() -> None:
                 with atomic_path(official_path) as temporary:
                     temporary.write_bytes(official_esz_upload.getvalue())
                 official_esz_path = str(official_path)
+            if official_esz_upload is None and official_esz_path:
+                st.caption(f"Using configured ESZ GeoJSON: {Path(official_esz_path).name}")
         today = date.today()
         st.markdown("**Historical screening dates**")
         earliest_date = today - timedelta(days=365 * 10)
@@ -566,9 +573,12 @@ def main() -> None:
         st.caption(f"Loaded saved Random Forest model: {model_path.name} · {artifact_metadata.get('sklearn_version', 'version unavailable')}")
     provenance_mode = run_config.get("mode", "unknown") if run_config else "unknown"
     validation_text = run_config.get("validation_status", "Change map not independently validated.") if run_config else "Run provenance unavailable."
+    boundary_note = (run_config or {}).get("boundary", {}).get(
+        "wording", "5 km analysis buffer is a proxy, not the legal ESZ boundary.",
+    )
     st.caption(
         f"Data provenance: {provenance_mode} · {parameters['past_date']} to {parameters['current_date']} · "
-        f"5 km analytical buffer proxy · {validation_text}"
+        f"{boundary_note} · {validation_text}"
     )
     try:
         high_zones = _load_high_zone_artifact(output_directory / "high_susceptibility_zones.geojson")
