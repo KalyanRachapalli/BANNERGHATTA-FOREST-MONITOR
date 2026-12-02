@@ -2,7 +2,7 @@
 
 ## Purpose and limits
 
-This project screens satellite imagery for vegetation-loss and built-up change candidates and estimates relative spatial susceptibility for field-review prioritization. It is not a legal boundary product, a finding of encroachment, calibrated probability, or a validated future forecast. The five-kilometre analysis buffer is a proxy for the ESZ, not the legally notified boundary. A user-supplied official ESZ GeoJSON can replace the proxy for a live run; no official boundary file has been supplied for the current outputs.
+This project screens satellite imagery for vegetation-loss and built-up change candidates and assigns a **relative susceptibility rank** for field-review prioritization. Spatial CV shows the rank orders screening-flagged change better than random against labels created by the screening rules. This is not independent change-map accuracy, a legal finding, a calibrated probability, or a validated future forecast. The five-kilometre analysis buffer is a proxy for the ESZ; no official ESZ GeoJSON has been supplied for the current outputs.
 
 ## Data, labels, and predictors
 
@@ -20,11 +20,13 @@ Spatial block size is estimated from spatial structure, train/validation samples
 
 On the current live 20 m run, spatial holdout ROC-AUC was 0.749. Top-5/10/20% captured 8.6/18.0/32.4% of positive screening labels versus 5/10/20% expected under random ranking. Spatial CV mean ROC-AUC was 0.629 (SD 0.040). The temporal holdout ROC-AUCs were 0.497 (SR+TOA) and 0.489 (SR-only), effectively random, based on only two eligible training pairs; these temporal results are exploratory. Balanced sampling and rule-generated labels limit all of these metrics.
 
-The Hansen 2023–2024 sidecar comparison covers 100% of the current valid screen raster. Agreement was 90.5%, precision 1.8%, and recall 57.5% against Hansen loss-year codes 2023–2024. This is a dataset-agreement diagnostic only; the no-loss majority inflates agreement, Hansen does not identify all spectral changes, and the comparison is not independent field validation.
+The Hansen 2023–2024 comparison covers 100% of the current valid screen raster. Baseline precision was 1.77% and recall 57.47% against Hansen loss-year codes. Controlled diagnostics produced precision/recall of 1.77%/74.11% in the baseline-forest proxy, 3.85%/32.81% with the retrospective persistence filter, and 3.26%/65.35% with a one-pixel tolerance. The baseline-forest proxy is past NDVI ≥ 0.4; the tolerance uses an 8-neighbour radius and allows many-to-one matches. Hansen is a comparison dataset, not field truth. Differences in definitions and dates cannot be separated with the current inputs, so these figures are not independent validation.
+
+TOA fallback performance is also summarized in `toa_fallback_stratification.json` and `.csv`. Spatial validation is grouped by sampled validation-block fallback share; temporal holdout is grouped by transition-pair share. On the saved live run, annual fallback share was below about 0.2% of valid pixels in each year, so SR/TOA mixing is unlikely to matter. Sparse bins are descriptive and should not be over-interpreted.
 
 ## Output interpretation and review
 
-The main 0–100 layer is an empirical percentile rank from the model scores, not calibrated probability. The uncertainty raster is across-tree vote spread, not a confidence interval. A 3×3 bivariate rank×uncertainty layer combines relative rank and vote spread for prioritization. High-zone polygons have area, rank, uncertainty, per-polygon cause notes, and current road/boundary-distance context. KML, GPX, and PDF outputs aid field checks only.
+The main 0–100 layer is an empirical percentile **relative susceptibility rank**, not a calibrated probability. The uncertainty raster is across-tree vote spread, not a confidence interval. A 3×3 bivariate layer combines relative susceptibility rank and vote spread for prioritization. High-zone polygons have area, rank, uncertainty, per-polygon cause notes, and current road/boundary-distance context. KML, GPX, and PDF outputs aid field checks only.
 
 The app supports stratified reviewer sampling, point review with annual image chips, completed-label upload, and area-adjusted accuracy/area reports with uncertainty intervals. Until labels and the matching design sidecar produce a report, the app states “Change map not independently validated.” No independent reviewer labels are currently included.
 
@@ -33,11 +35,11 @@ Cause fields are rule-based candidate notes, not calibrated attribution. `probab
 1. **Fire-related vegetation disturbance** when at least one FIRMS detection falls inside a vegetation patch in either 91-day query window around the selected past/present composite dates and dNBR (past NBR minus present NBR) is at least 0.10. Confidence is `rule-based: medium`.
 2. **Quarry** for built-up candidates with area at least 5 ha and compactness below 0.30, where compactness is `4π × area / perimeter²`.
 3. **Construction or built-up expansion** for built-up candidates with compactness at least 0.30.
-4. **Seasonal or drought stress** for vegetation candidates when CHIRPS rainfall difference is at most −20%, persistence is below 0.50, and no queried FIRMS detection intersects the patch.
+4. **Seasonal or drought stress** for vegetation candidates when the CHIRPS comparison-period rainfall difference is at most −20%, persistence is below 0.50, and no queried FIRMS detection intersects the patch. This rainfall difference is only an anomaly proxy; it is not a long-term climatological anomaly.
 5. **Persistent clearing** for vegetation candidates with persistence at least 0.50.
 6. **Undetermined change** for all remaining patches.
 
-Confidence is `rule-based: low` for rules 2–6. It is an ordering label only and has not been calibrated against reviewed causes. `cause_evidence` is a list recording persistence fraction, patch area and compactness, dNBR availability/value, FIRMS status/hits, and CHIRPS anomaly. When `FIRMS_MAP_KEY` is absent or requests fail, fire evidence is **unavailable**, never “no fire”; an empty query result only means no returned detection in those windows. The cached NASA area API requests use VIIRS SNPP standard processing and MODIS standard processing over ±45 days around each selected composite date. This can miss fires outside those windows, cloud-obscured/small events, other sensor products, and non-fire thermal anomalies.
+Confidence is `rule-based: low` for rules 2–6. It is an ordering label only and has not been calibrated against reviewed causes. `cause_evidence` is a list recording persistence fraction, patch area and compactness, dNBR availability/value, FIRMS status/hits, and CHIRPS rainfall difference. When `FIRMS_MAP_KEY` is absent or requests fail, fire evidence is **unavailable**, never “no fire”; an empty query result only means no returned detection in those windows. Cached NASA area API requests use VIIRS SNPP standard processing and MODIS standard processing over ±45 days around each selected composite date, through the [NASA FIRMS Area CSV API](https://firms.modaps.eosdis.nasa.gov/api/area). This can miss fires outside those windows, cloud-obscured/small events, other sensor products, and non-fire thermal anomalies.
 
 Annual GEE composites carry B12 as an optional trailing band, preserving the existing positions of the five temporal-model bands. When both selected annual years have B12, `cause_evidence/cause_evidence.tif` contains past B12, present B12, and dNBR; a schema sidecar records version 1.0. Missing B12 leaves the run usable and records the dNBR sidecar as unavailable. The core `aoi_stack.tif` remains eight bands. dNBR is a broad spectral cue and does not prove fire; construction and quarry rules use patch shape/size heuristics only. Dry-season phenology, mixed pixels, rainfall-window mismatch, FIRMS detection limits, and the lack of independent causal labels can all produce incorrect notes. Reviewers must check dated imagery or field evidence before assigning a cause.
 
@@ -48,8 +50,8 @@ Spatial estimators are stored as `random_forest.joblib`, `vegetation_loss_model.
 ## Data and validation requirements still outstanding
 
 - A legally notified ESZ GeoJSON is required to replace the proxy boundary in the current live results.
-- Reviewers need date-matched reference imagery or field observations and must complete the generated sample/design files for independent accuracy estimates.
+- Reviewers need date-matched reference imagery or field observations and must complete the generated sample/design files for independent accuracy estimates. About 200–300 reviewed points are a useful starting sample, subject to the sampling design and stratum sizes.
 - Historical road-network snapshots are needed before road proximity can be used as a dated temporal predictor.
-- FIRMS access and added spectral bands/reference rules are needed for cause attribution beyond low-confidence candidate notes.
+- `FIRMS_MAP_KEY` is needed to execute the real FIRMS join. B12/dNBR remains unavailable for bundles that do not contain B12.
 - Temporal skill needs more eligible transitions and independent temporal reference labels; the current held-out result is near random.
 - Synthetic runs are strictly offline software checks and must never be reported as Bannerghatta findings.
