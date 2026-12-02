@@ -54,6 +54,13 @@ from config import (
 from feature_policy import assert_features_precede_t0
 from field_exports import enrich_patrol_zones
 from screening import ScreeningResult
+from toa_stratification import (
+    fallback_share_bin,
+    period_fallback_share,
+    sampled_fallback_shares,
+    score_by_stratum,
+    write_stratification,
+)
 
 LOGGER = logging.getLogger(__name__)
 
@@ -397,7 +404,7 @@ def _block_sensitivity(x: np.ndarray, y: np.ndarray, xy: np.ndarray, block_sizes
     return output
 
 
-def train_spatial_model(drivers: DriverStack, screening: ScreeningResult, total_samples: int = DEFAULT_TOTAL_SAMPLES, block_size: int | None = None, cap_fraction: float = MAX_SAMPLES_PER_BLOCK_FRACTION, min_holdout_blocks: int = MIN_HOLDOUT_BLOCKS, min_total_blocks: int = MIN_TOTAL_BLOCKS, seed: int = RANDOM_SEED) -> tuple[RandomForestClassifier, dict[str, Any], list[dict[str, float | str | None]]]:
+def train_spatial_model(drivers: DriverStack, screening: ScreeningResult, total_samples: int = DEFAULT_TOTAL_SAMPLES, block_size: int | None = None, cap_fraction: float = MAX_SAMPLES_PER_BLOCK_FRACTION, min_holdout_blocks: int = MIN_HOLDOUT_BLOCKS, min_total_blocks: int = MIN_TOTAL_BLOCKS, seed: int = RANDOM_SEED, annual_directory: Path | None = None) -> tuple[RandomForestClassifier, dict[str, Any], list[dict[str, float | str | None]]]:
     """Train a random forest with held-out spatial blocks and spatial-only CV."""
     positives = screening.vegetation_loss_mask | screening.new_built_up_mask
     pixel_size = (abs(drivers.transform.a) + abs(drivers.transform.e)) / 2.0
@@ -479,6 +486,11 @@ def train_spatial_model(drivers: DriverStack, screening: ScreeningResult, total_
     cv_summary: dict[str, dict[str, float | None]] = {}
     fold_details: list[dict[str, Any]] = []
     comparison_folds: dict[str, list[dict[str, Any]]] = {}
+    strata_truth: list[np.ndarray] = []
+    strata_probability: list[np.ndarray] = []
+    strata_share: list[np.ndarray] = []
+    strata_groups: list[np.ndarray] = []
+    pixel_fallback_share = sampled_fallback_shares(annual_directory, rows, cols) if annual_directory else None
     skipped_folds: list[dict[str, Any]] = []
     remaining_groups = np.unique(groups[train_mask])
     splits = min(5, remaining_groups.size)
@@ -528,6 +540,11 @@ def train_spatial_model(drivers: DriverStack, screening: ScreeningResult, total_
             fold_score = _scores(y_valid, fold_model.predict_proba(x_valid)[:, 1])
             fold_score["repeat_fold"] = repeat_fold
             fold_scores.append(fold_score)
+            if pixel_fallback_share is not None:
+                strata_truth.append(y_valid)
+                strata_probability.append(fold_model.predict_proba(x_valid)[:, 1])
+                strata_share.append(pixel_fallback_share[outer_valid_index])
+                strata_groups.append(groups[outer_valid_index])
             edge_idx = [i for i, name in enumerate(drivers.names) if name == "distance_to_forest_edge_m"]
             comparators: dict[str, tuple[Any, list[int]]] = {
                 "distance_to_road_only": (LogisticRegression(class_weight="balanced", max_iter=500), road_idx),
@@ -607,6 +624,11 @@ def train_spatial_model(drivers: DriverStack, screening: ScreeningResult, total_
     metrics: dict[str, Any] = {"spatial_cv": cv_summary, "spatial_cv_folds": fold_details, "model_comparisons": comparison_summary, "holdout": holdout, "low_confidence_validation": low_confidence, "total_blocks": int(unique_groups.size), "holdout_blocks": int(holdout_count), "samples": int(y.size), "feature_names": drivers.names, "training_data_sha256": training_digest,
                               "spatial_validation_design": {"block_size_m": selected_block_size, "block_size_diagnostic": block_size_diagnostic, "buffer_gap_m": buffer_gap_meters, "minimum_sample_spacing_m": max(30.0, pixel_size * 3.0), "group_kfold_repeats": 3, "buffer_purging": True, "skipped_folds": skipped_folds, "hyperparameter_search": tuning},
                               "block_size_sensitivity": block_sensitivity}
+    if strata_truth:
+        metrics["toa_fallback_spatial_cv"] = score_by_stratum(
+            np.concatenate(strata_truth), np.concatenate(strata_probability),
+            np.concatenate(strata_share), grouping=np.concatenate(strata_groups),
+        )
     # The production model learns from all balanced samples after validation.
     final_parameters = tuning.get("best_parameters", {"n_estimators": 100, "max_depth": 10, "min_samples_leaf": 2})
     final_model = RandomForestClassifier(**final_parameters, random_state=seed, n_jobs=-1, class_weight="balanced")
@@ -775,7 +797,11 @@ def run_susceptibility_model(stack_path: Path, roads_path: Path, screening: Scre
     boundaries_path = Path(stack_path).parent / "aoi_boundaries.geojson"
     drivers = build_driver_stack(stack_path, roads_path, screening, boundaries_path=boundaries_path,
                                  include_osm_roads=include_osm_roads, feature_t0=feature_t0)
-    model, metrics, importance = train_spatial_model(drivers, screening, total_samples=total_samples)
+    annual_directory = Path(stack_path).parent / "annual_composites"
+    model, metrics, importance = train_spatial_model(
+        drivers, screening, total_samples=total_samples,
+        annual_directory=annual_directory if annual_directory.is_dir() else None,
+    )
     model_path = output_directory / "random_forest.joblib"
     with tempfile.NamedTemporaryFile(dir=output_directory, prefix="random_forest.", suffix=".part", delete=False) as temp_model:
         temporary_model_path = Path(temp_model.name)
@@ -825,12 +851,55 @@ def run_susceptibility_model(stack_path: Path, roads_path: Path, screening: Scre
     metadata_tmp.replace(metadata_path)
     metrics["feature_periods"] = drivers.feature_periods or []
     metrics["label_period"] = {"t0": feature_t0, "baseline": [PAST_START, PAST_END], "comparison": [PRESENT_START, PRESENT_END], "label_definition": "thresholded NDVI/NDBI change candidates"}
-    annual_directory = Path(stack_path).parent / "annual_composites"
+    stratification: dict[str, Any] = {
+        "definition": "Spatial bins use the sampled validation blocks' mean pixel-level annual fallback share. Temporal bins use the area-weighted fallback share across annual composites in each held-out transition window.",
+        "bins": {"0%": "zero observed fallback", "0-1%": "greater than zero and at most 1%", ">1%": "greater than 1%"},
+        "spatial_cv": metrics.get("toa_fallback_spatial_cv", []), "temporal": [],
+        "annual_fallback_share": [],
+        "limitations": "Strata are descriptive, repeated spatial CV folds reuse observations, and thin or empty strata are not interpretable as stable performance estimates.",
+    }
     if annual_directory.is_dir() and boundaries_path.is_file():
         from temporal_model import evaluate_temporal_series
 
         temporal = evaluate_temporal_series(annual_directory, Path(stack_path), boundaries_path, drivers, transition_years=transition_years)
         metrics["temporal_evaluation"] = temporal
+        test_pairs = temporal.get("pair_definition", {}).get("test", [])
+        if test_pairs:
+            test_start, test_end = test_pairs[0]
+            share = period_fallback_share(annual_directory, int(test_start), int(test_end))
+            if share is not None:
+                stratum = fallback_share_bin(share)
+                for name, result in temporal.get("comparisons", {}).items():
+                    test_metrics = result.get("test")
+                    if test_metrics:
+                        stratification["temporal"].append({
+                            "model": name, "transition_pair": f"{test_start}->{test_end}",
+                            "fallback_share": share, "fallback_share_bin": stratum,
+                            "samples": int(test_metrics.get("samples", 0)),
+                            "accuracy": test_metrics.get("accuracy"), "precision": test_metrics.get("precision"),
+                            "recall": test_metrics.get("recall"), "roc_auc": test_metrics.get("roc_auc"),
+                            "status": result.get("evaluation_strength", result.get("status", "available")),
+                        })
+        for annual_path in sorted(annual_directory.glob("annual_*.tif")):
+            try:
+                year = int(annual_path.stem.rsplit("_", 1)[1])
+            except ValueError:
+                continue
+            share = period_fallback_share(annual_directory, year, year)
+            if share is not None:
+                stratification["annual_fallback_share"].append({
+                    "year": year, "fallback_share": share,
+                    "fallback_share_percent": share * 100,
+                    "fallback_share_bin": fallback_share_bin(share),
+                })
+        shares = [row["fallback_share"] for row in stratification["annual_fallback_share"]]
+        if shares and max(shares) < 0.002:
+            stratification["interpretation"] = (
+                "TOA fallback was below about 0.2% of valid pixels per year in this run; SR/TOA mixing is unlikely to matter. "
+                "Thin strata remain descriptive and should not be over-interpreted."
+            )
+        else:
+            stratification["interpretation"] = "Fallback shares vary across years; inspect stratum sample counts and do not over-interpret thin strata."
         metrics["three_year_baseline"] = {
             "description": "Existing current-window susceptibility model; spatial CV and spatial holdout are retained for context and are not directly equivalent to the temporal test split.",
             "spatial_cv": metrics.get("spatial_cv"),
@@ -849,6 +918,11 @@ def run_susceptibility_model(stack_path: Path, roads_path: Path, screening: Scre
             writer = csv.DictWriter(stream, fieldnames=["comparison", "feature", "importance"])
             writer.writeheader()
             writer.writerows(temporal_importance)
+    else:
+        stratification["status"] = "unavailable"
+        stratification["reason"] = "Annual composite sidecars are unavailable."
+    metrics["toa_fallback_stratification"] = stratification
+    write_stratification(output_directory, stratification)
     probability_path = predict_probability_raster(model, drivers, output_directory / "change_susceptibility.tif")
     uncertainty_path = predict_uncertainty_raster(model, drivers, output_directory / "susceptibility_uncertainty.tif")
     build_bivariate_priority_raster(probability_path, uncertainty_path,

@@ -851,6 +851,24 @@ def main() -> None:
         st.write("The 100-tree Random Forest learns spatial patterns from historical change labels. Map values are relative percentile ranks that help compare locations for review; they are not a validated 1-year or 3-year forecast.")
         st.caption("Spatial cross-validation uses current OSM road distance only when enabled; the comparison table includes a no-roads ablation. Temporal models exclude roads because dated historical road layers are unavailable.")
         st.caption("Current model inputs can vary with available source data. The chart below shows only features actually used in this run.")
+        toa_report = metrics.get("toa_fallback_stratification")
+        if toa_report:
+            st.markdown("#### TOA fallback stratification")
+            st.caption(toa_report.get("interpretation", "Fallback-stratified metrics are descriptive; inspect sample counts."))
+            st.caption(toa_report.get("limitations", "Thin strata may be unstable."))
+            toa_rows = [
+                {"Metric family": "Spatial CV", **row}
+                for row in toa_report.get("spatial_cv", [])
+            ] + [
+                {"Metric family": f"Temporal {row.get('model', '')}", **row}
+                for row in toa_report.get("temporal", [])
+            ]
+            if toa_rows:
+                st.dataframe(pd.DataFrame(toa_rows), hide_index=True, use_container_width=True)
+            annual_rows = toa_report.get("annual_fallback_share", [])
+            if annual_rows:
+                with st.expander("Annual TOA fallback shares"):
+                    st.dataframe(pd.DataFrame(annual_rows), hide_index=True, use_container_width=True)
         domain_models = metrics.get("separate_domain_models", {})
         if domain_models:
             st.markdown("#### Separate change-type models")
