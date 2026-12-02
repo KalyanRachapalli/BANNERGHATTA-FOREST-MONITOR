@@ -56,7 +56,8 @@ from validation_report import summarize_validation
 from validation_sampling import create_validation_sample
 
 LOGGER = logging.getLogger(__name__)
-APP_TITLE = "Satellite-Based Forest Encroachment Screening & Susceptibility Mapping for Bannerghatta National Park"
+APP_TITLE = "Satellite-Based Forest Encroachment Screening & Relative Susceptibility Rank Mapping for Bannerghatta National Park"
+SYNTHETIC_BANNER = "SYNTHETIC DATA — this offline demonstration is illustrative and is not an observation or finding about Bannerghatta."
 DISCLAIMER = (
     "This is a satellite-based screening and susceptibility aid. Detected changes include vegetation loss from fire, "
     "drought, seasonal leaf-drop, and quarrying, and are not confirmed encroachment. Results must be verified "
@@ -331,7 +332,7 @@ def _render_map(bundle: ArtifactBundle, screening: Any, probability_path: Path, 
             if quality_overlay is not None:
                 folium.raster_layers.ImageOverlay(quality_overlay[0], bounds=quality_overlay[1], name="Low image coverage (unknown pixels)", opacity=1).add_to(dual.m1)
         if not historical_only:
-            folium.raster_layers.ImageOverlay(overlay, bounds=bounds, name="Relative Susceptibility", opacity=1).add_to(dual.m2)
+            folium.raster_layers.ImageOverlay(overlay, bounds=bounds, name="Relative susceptibility rank", opacity=1).add_to(dual.m2)
         folium.LayerControl().add_to(dual.m1)
         folium.LayerControl().add_to(dual.m2)
         st_folium(dual, use_container_width=True, height=560, key="dual_map")
@@ -353,7 +354,7 @@ def _render_map(bundle: ArtifactBundle, screening: Any, probability_path: Path, 
             if show_boundaries:
                 _add_boundaries(susceptibility, boundaries)
             if not historical_only:
-                folium.raster_layers.ImageOverlay(overlay, bounds=bounds, name="Relative Susceptibility", opacity=1).add_to(susceptibility)
+                folium.raster_layers.ImageOverlay(overlay, bounds=bounds, name="Relative susceptibility rank", opacity=1).add_to(susceptibility)
             folium.LayerControl().add_to(susceptibility)
             st_folium(susceptibility, use_container_width=True, height=500, key="susceptibility_map")
 
@@ -453,7 +454,7 @@ def main() -> None:
     </style>
     """, unsafe_allow_html=True)
     st.title("🌿 Bannerghatta Forest Monitor")
-    st.caption("Satellite change screening and relative patrol-priority mapping")
+    st.caption("Satellite change screening and relative susceptibility rank for patrol-priority mapping")
     with st.sidebar:
         st.header("Analysis controls")
         st.caption("Choose a demo or connect your Earth Engine project.")
@@ -495,8 +496,8 @@ def main() -> None:
             dndbi = st.slider("Built-up change threshold", 0.02, 0.40, float(DEFAULT_DNDBI_THRESHOLD), 0.01, help="Higher values require a stronger built-up index increase.")
             robust_mad = st.toggle("Use robust MAD thresholds", value=False,
                                    help="Derives per-run cutoffs from stable pixels; results remain screening candidates and the sensitivity sweep is shown below.")
-        medium_threshold = st.slider("Medium priority starts (rank)", 1, 69, int(DEFAULT_MEDIUM_RISK_PERCENT))
-        high_threshold = st.slider("High priority starts (rank)", medium_threshold + 1, 100, int(DEFAULT_HIGH_RISK_PERCENT))
+        medium_threshold = st.slider("Medium priority starts (relative susceptibility rank)", 1, 69, int(DEFAULT_MEDIUM_RISK_PERCENT))
+        high_threshold = st.slider("High priority starts (relative susceptibility rank)", medium_threshold + 1, 100, int(DEFAULT_HIGH_RISK_PERCENT))
         scale = st.selectbox("Pixel size", [10, 20, 30], index=0, format_func=lambda value: f"{value} m")
         transition_years = st.selectbox("Training and validation transition", [1, 2, 3], index=1, format_func=lambda value: f"{value}-year change", help="The held-out test remains the 2023→2026 three-year comparison so it stays comparable to the current baseline.")
         samples = st.number_input("Training samples", min_value=5_000, max_value=20_000, value=DEFAULT_TOTAL_SAMPLES, step=1_000,
@@ -570,8 +571,6 @@ def main() -> None:
     actual_synthetic = bool(run_config and (
         run_config.get("mode") == "synthetic" or run_config.get("input_bundle_mode") == "synthetic"
     ))
-    if actual_synthetic:
-        st.warning("SYNTHETIC DATA — this offline demonstration is illustrative and is not an observation or finding about Bannerghatta.")
     if model_path.is_file():
         st.caption(f"Loaded saved Random Forest model: {model_path.name} · {artifact_metadata.get('sklearn_version', 'version unavailable')}")
     provenance_mode = run_config.get("mode", "unknown") if run_config else "unknown"
@@ -599,18 +598,22 @@ def main() -> None:
     high_count = len(high_zones)
     tabs = st.tabs(["Overview", "Change screening", "Risk insights", "Field action"])
     with tabs[0]:
+        if actual_synthetic:
+            st.warning(SYNTHETIC_BANNER)
         st.subheader("Field snapshot")
-        st.write("This tool screens same-season satellite data for candidate vegetation change, then ranks areas by relative spatial susceptibility. Every alert needs field or official-map review.")
+        st.write("This tool screens same-season satellite data for candidate vegetation change, then provides a relative susceptibility rank for review. Every alert needs field or official-map review.")
         cards = st.columns(4)
         cards[0].metric("Candidate vegetation change", f"{loss_ha:.1f} ha")
         cards[1].metric("Candidate built-up change", f"{built_ha:.1f} ha")
         cards[2].metric("Usable imagery", f"{coverage:.1f}%" if coverage is not None else "Unavailable", help="Share of study pixels with all reflectance bands valid in both periods; the rest are unknown.")
         cards[3].metric("High-priority polygons", f"{high_count:,}")
-        st.markdown("**Map key:** 🟥 candidate vegetation loss · 🟨 candidate built-up/quarrying · 🟩 lower · 🟧 medium · 🟥 higher relative susceptibility")
-        st.info("Map colors show an empirical percentile rank of the current model score. They are not calibrated future probabilities or confirmation of encroachment.")
+        st.markdown("**Map key:** 🟥 candidate vegetation loss · 🟨 candidate built-up/quarrying · 🟩 lower · 🟧 medium · 🟥 higher relative susceptibility rank")
+        st.info("The relative susceptibility rank is an empirical percentile of the current model score. It is not a calibrated future probability or confirmation of encroachment.")
         st.subheader("Change and priority map")
         _render_map(bundle, screening, probability_path, float(medium_threshold), float(high_threshold), show_boundaries)
     with tabs[1]:
+        if actual_synthetic:
+            st.warning(SYNTHETIC_BANNER)
         st.subheader("Historical change screening")
         seasonal_offset = seasonal_offset_days(past_date, effective_comparison_date)
         if synthetic:
@@ -800,7 +803,10 @@ def main() -> None:
                 hansen = json.loads(hansen_path.read_text(encoding="utf-8"))
                 if hansen.get("status") == "available":
                     st.markdown("#### Hansen 2023–2024 dataset comparison")
-                    st.json(hansen)
+                    hansen_cols = st.columns(2)
+                    hansen_cols[0].metric("Precision vs Hansen", f"{100 * hansen['precision_vs_hansen']:.2f}%")
+                    hansen_cols[1].metric("Recall vs Hansen", f"{100 * hansen['recall_vs_hansen']:.2f}%")
+                    st.caption(f"{hansen.get('valid_comparison_pixels', 0):,} valid pixels. Hansen is a comparison dataset, not field truth; precision and recall depend on differing date windows and change definitions.")
                 else:
                     st.caption("Hansen 2023–2024 comparison is unavailable for this run; it is not substituted with synthetic reference labels.")
             except (OSError, json.JSONDecodeError) as exc:
@@ -850,8 +856,10 @@ def main() -> None:
             if path.exists():
                 st.download_button(f"Download {label}", path.read_bytes(), filename, "application/geo+json", key=f"download_{filename}")
     with tabs[2]:
+        if actual_synthetic:
+            st.warning(SYNTHETIC_BANNER)
         st.subheader("Relative susceptibility and model notes")
-        st.write("The 100-tree Random Forest learns spatial patterns from historical change labels. Map values are relative percentile ranks that help compare locations for review; they are not a validated 1-year or 3-year forecast.")
+        st.write("The 100-tree Random Forest learns spatial patterns from historical change labels. The relative susceptibility rank helps compare locations for review; it is not a validated 1-year or 3-year forecast.")
         st.caption("Spatial cross-validation uses current OSM road distance only when enabled; the comparison table includes a no-roads ablation. Temporal models exclude roads because dated historical road layers are unavailable.")
         st.caption("Current model inputs can vary with available source data. The chart below shows only features actually used in this run.")
         toa_report = metrics.get("toa_fallback_stratification")
@@ -875,15 +883,15 @@ def main() -> None:
         domain_models = metrics.get("separate_domain_models", {})
         if domain_models:
             st.markdown("#### Separate change-type models")
-            st.caption("Each layer is ranked within its own eligible domain. A nodata pixel means the pixel is outside that model's domain or lacks valid predictor data.")
+            st.caption("Each domain-specific relative susceptibility rank layer is ranked within its own eligible domain. A nodata pixel means the pixel is outside that model's domain or lacks valid predictor data.")
             st.dataframe(pd.DataFrame([
                 {"Model": label.replace("_", " ").title(), "Status": result.get("status", "not recorded"),
                  "Eligible pixels": result.get("domain_pixels"), "Candidate pixels": result.get("positive_pixels"),
                  "Spatial holdout ROC-AUC": result.get("spatial_holdout", {}).get("roc_auc")}
                 for label, result in domain_models.items()
             ]), hide_index=True, use_container_width=True)
-            for label, filename in (("Vegetation-loss ranking GeoTIFF", "vegetation_loss_susceptibility.tif"),
-                                    ("Built-up ranking GeoTIFF", "built_up_susceptibility.tif")):
+            for label, filename in (("Vegetation-loss relative susceptibility rank GeoTIFF", "vegetation_loss_susceptibility.tif"),
+                                    ("Built-up relative susceptibility rank GeoTIFF", "built_up_susceptibility.tif")):
                 raster_path = output_directory / filename
                 if raster_path.exists():
                     st.download_button(f"Download {label}", raster_path.read_bytes(), filename, "image/tiff", key=f"download_{filename}")
@@ -901,8 +909,8 @@ def main() -> None:
             st.download_button("Download model uncertainty GeoTIFF", uncertainty_path.read_bytes(), "susceptibility_uncertainty.tif", "image/tiff")
         bivariate_path = output_directory / "rank_uncertainty_bivariate.tif"
         if bivariate_path.exists():
-            st.caption("Bivariate cells encode low/medium/high relative rank crossed with low/medium/high tree-vote spread (nine classes). This is a review-priority layer, not a probability or confidence interval.")
-            st.download_button("Download rank × uncertainty layer", bivariate_path.read_bytes(), "rank_uncertainty_bivariate.tif", "image/tiff")
+            st.caption("Bivariate cells encode low/medium/high relative susceptibility rank crossed with low/medium/high tree-vote spread (nine classes). This is a review-priority layer, not a probability or confidence interval.")
+            st.download_button("Download relative susceptibility rank × uncertainty layer", bivariate_path.read_bytes(), "rank_uncertainty_bivariate.tif", "image/tiff")
         m1, m2, m3 = st.columns(3)
         m1.metric("Spatial CV accuracy", _metric_mean_std(metrics, "accuracy"))
         m2.metric("Spatial CV ROC-AUC", _metric_mean_std(metrics, "roc_auc"))
@@ -923,12 +931,12 @@ def main() -> None:
             rf_auc = comparisons.get("random_forest_all_features", {}).get("roc_auc", {}).get("mean")
             other_aucs = [v.get("roc_auc", {}).get("mean") for k, v in comparisons.items() if k != "random_forest_all_features" and v.get("roc_auc", {}).get("mean") is not None]
             if rf_auc is not None and other_aucs and rf_auc <= max(other_aucs):
-                st.warning("The Random Forest did not outperform every simple baseline on mean spatial-CV ROC-AUC. Treat its ranking cautiously.")
+                st.warning("The Random Forest did not outperform every simple baseline on mean spatial-CV ROC-AUC. Treat its relative susceptibility rank cautiously.")
         holdout = metrics.get("holdout", {})
         gain_curve = holdout.get("gain_lift_curve", [])
         if gain_curve:
             st.markdown("#### Held-out gain / lift")
-            st.caption("Cumulative capture shows the share of flagged holdout samples found by reviewing the highest-ranked fraction. Labels are screening labels, not independently verified events.")
+            st.caption("Cumulative capture shows the share of flagged holdout samples found by reviewing the highest relative susceptibility ranks. Labels are screening labels, not independently verified events.")
             gain_frame = pd.DataFrame(gain_curve).set_index("top_fraction")[["cumulative_gain", "lift", "precision_at_fraction"]]
             st.line_chart(gain_frame)
         block_rows = metrics.get("block_size_sensitivity", [])
@@ -989,9 +997,11 @@ def main() -> None:
                     st.caption("Historical evaluation feature importance (reported separately for each data-source comparison).")
                     st.dataframe(pd.DataFrame(temporal_importance), hide_index=True, use_container_width=True)
         else:
-            st.info("Annual temporal comparison is unavailable; the current spatial susceptibility result is still shown.")
+            st.info("Annual temporal comparison is unavailable; the current spatial relative susceptibility rank is still shown.")
         _render_map(bundle, screening, probability_path, float(medium_threshold), float(high_threshold), show_boundaries, risk_only=True)
     with tabs[3]:
+        if actual_synthetic:
+            st.warning(SYNTHETIC_BANNER)
         st.subheader("Priority areas for field review")
         st.write("Use these locations to guide checks, not as enforcement findings. Confirm access, land status, and conditions on the ground.")
         if not high_zones.empty:
@@ -1002,13 +1012,13 @@ def main() -> None:
             ranked = ranked.sort_values("mean_rank", ascending=False)
             ranked.insert(0, "priority", range(1, len(ranked) + 1))
             fields = ["priority", "latitude", "longitude", "mean_rank", "area_ha", "nearest_road_distance_m", "analysis_boundary_distance_m"]
-            st.dataframe(ranked[fields].rename(columns={"mean_rank":"Mean relative rank", "area_ha":"Area (ha)", "nearest_road_distance_m":"Nearest current road (m)", "analysis_boundary_distance_m":"Analysis-boundary edge (m)"}), hide_index=True, use_container_width=True)
+            st.dataframe(ranked[fields].rename(columns={"mean_rank":"Mean relative susceptibility rank", "area_ha":"Area (ha)", "nearest_road_distance_m":"Nearest current road (m)", "analysis_boundary_distance_m":"Analysis-boundary edge (m)"}), hide_index=True, use_container_width=True)
             st.markdown("#### Polygon evidence card")
             chosen_priority = st.selectbox("High-priority polygon", ranked.priority.tolist(), key=f"evidence_polygon_{state_hash}")
             feature = ranked.loc[ranked.priority == chosen_priority].iloc[0]
             evidence_cols = st.columns(4)
             evidence_cols[0].metric("Area", f"{feature.area_ha:.2f} ha")
-            evidence_cols[1].metric("Mean relative rank", f"{feature.mean_rank:.1f}/100")
+            evidence_cols[1].metric("Mean relative susceptibility rank", f"{feature.mean_rank:.1f}/100")
             evidence_cols[2].metric("Nearest road", f"{feature.nearest_road_distance_m:.0f} m" if pd.notna(feature.nearest_road_distance_m) else "Unavailable")
             evidence_cols[3].metric("Boundary edge", f"{feature.analysis_boundary_distance_m:.0f} m" if pd.notna(feature.analysis_boundary_distance_m) else "Unavailable")
             series = _polygon_ndvi_series(feature.geometry, bundle.annual_directory)

@@ -73,7 +73,7 @@ def test_streamlit_synthetic_tabs_render_without_exceptions(tmp_path, monkeypatc
         )
         write_run_metadata(
             root,
-            {"mode": "synthetic", "past_date": settings.past_date,
+            {"data_mode": "synthetic", "past_date": settings.past_date,
              "current_date": settings.current_date, "samples": settings.samples,
              "dndvi": settings.dndvi, "dndbi": settings.dndbi},
             bundle, screening, settings.pipeline,
@@ -95,7 +95,12 @@ def test_streamlit_synthetic_tabs_render_without_exceptions(tmp_path, monkeypatc
         "Overview", "Change screening", "Risk insights", "Field action",
     ]
     assert all(tab.children for tab in app.tabs)
-    assert any(button.label == "Download rank × uncertainty layer" for button in app.download_button)
+    missing_banners = [
+        tab.label for tab in app.tabs
+        if not any("SYNTHETIC DATA" in warning.value for warning in tab.warning)
+    ]
+    assert not missing_banners, {tab.label: [item.value for item in tab.warning] for tab in app.tabs}
+    assert any(button.label == "Download relative susceptibility rank × uncertainty layer" for button in app.download_button)
     assert any(button.label == "Download high-priority KML" for button in app.download_button)
     assert any(button.label == "Download GPX patrol points" for button in app.download_button)
     assert any(button.label == "Download one-page field brief (PDF)" for button in app.download_button)

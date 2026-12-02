@@ -582,6 +582,8 @@ def test_validation_report_known_area_adjusted_example(tmp_path) -> None:
     assert np.isclose(excluded["estimated_reference_area_ha"]["change"]["estimate"], 15.0)
     assert np.isclose(excluded["estimated_reference_area_ha"]["no_change"]["estimate"], 25.0)
     assert np.isclose(excluded["overall_accuracy"]["estimate"], 0.75)
+    assert np.isclose(excluded["class_metrics"]["change"]["precision_user_accuracy"]["estimate"], 0.75)
+    assert np.isclose(excluded["class_metrics"]["change"]["recall_producer_accuracy"]["estimate"], 0.50)
     assert np.isclose(report["unsure_scenarios"]["unsure_as_change"]["estimated_reference_area_ha"]["change"]["estimate"], 15.5)
     assert np.isclose(report["unsure_scenarios"]["unsure_as_no_change"]["estimated_reference_area_ha"]["no_change"]["estimate"], 26.5)
     assert report["reviewer_count"] == 2

@@ -78,7 +78,11 @@ def main() -> int:
         persistence = json.loads(persistence_path.read_text(encoding="utf-8"))
         print("Annual persistence summary: " + json.dumps(persistence, sort_keys=True))
     if "hansen_summary" in locals():
-        print("Hansen benchmark agreement: " + json.dumps(hansen_summary, sort_keys=True))
+        hansen_metrics = {key: hansen_summary.get(key) for key in (
+            "status", "precision_vs_hansen", "recall_vs_hansen",
+            "valid_comparison_pixels", "reference_coverage_fraction", "interpretation",
+        )}
+        print("Hansen precision/recall (dataset comparison): " + json.dumps(hansen_metrics, sort_keys=True))
     print(f"High susceptibility: {_area(model.high_zones):.2f} ha")
     print("Separate loss/built-up models: " + json.dumps(metrics.get("separate_domain_models", {}), sort_keys=True))
     print(f"Primary model evidence (spatial block CV): {json.dumps(metrics.get('spatial_cv', {}), sort_keys=True)}")
