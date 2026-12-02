@@ -7,6 +7,7 @@ from pathlib import Path
 from typing import Any
 
 from config import PipelineSettings
+from performance import StageRecorder, _active
 
 from .ingest import load_inputs
 from .model import run_model_stage
@@ -49,7 +50,7 @@ class RunArtifacts:
     run_manifest_path: Path
 
 
-def run_pipeline(settings: RunSettings) -> RunArtifacts:
+def _execute_pipeline(settings: RunSettings) -> RunArtifacts:
     """Execute ingestion → screening → model → metadata and return artifacts."""
     output = Path(settings.output_directory).expanduser().resolve()
     output.mkdir(parents=True, exist_ok=True)
@@ -81,3 +82,17 @@ def run_pipeline(settings: RunSettings) -> RunArtifacts:
     }
     config_path, manifest_path = record_run(output, params, bundle, screening, settings.pipeline)
     return RunArtifacts(bundle, screening, model, vectors, hansen, output, config_path, manifest_path)
+
+
+def run_pipeline(settings: RunSettings, progress=None) -> RunArtifacts:
+    """Execute with stage timing even when a stage raises an exception."""
+    recorder = StageRecorder(progress)
+    token = _active.set(recorder)
+    output = Path(settings.output_directory).expanduser().resolve()
+    output.mkdir(parents=True, exist_ok=True)
+    try:
+        with recorder.stage("pipeline overhead"):
+            return _execute_pipeline(settings)
+    finally:
+        _active.reset(token)
+        recorder.write(output)

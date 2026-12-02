@@ -6,6 +6,7 @@ from datetime import date, timedelta
 from pathlib import Path
 
 from cause_evidence import apply_patch_cause_evidence, build_dnbr_sidecar
+from performance import timed
 from screening import (
     compare_hansen_reference,
     export_persistence_diagnostics,
@@ -17,6 +18,7 @@ from screening import (
 LOGGER = logging.getLogger(__name__)
 
 
+@timed('screening')
 def run_screen_stage(bundle, output_directory: Path, dndvi: float, dndbi: float,
                      robust_mad: bool, baseline_date: date, comparison_date: date,
                      mode: str = "live"):

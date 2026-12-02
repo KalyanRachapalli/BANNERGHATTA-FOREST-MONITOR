@@ -20,6 +20,7 @@ from config import (
     RASTER_NODATA,
     TARGET_CRS,
 )
+from performance import timed
 
 LOGGER = logging.getLogger(__name__)
 
@@ -310,6 +311,7 @@ def export_persistence_diagnostics(result: ScreeningResult, annual_directory: Pa
     return {"persistence_summary": persistence_path, "threshold_sensitivity": mad_path}
 
 
+@timed('Hansen comparison')
 def compare_hansen_reference(screening: ScreeningResult, hansen_path: Path,
                              output_path: Path | None = None) -> dict[str, object]:
     """Compare flagged vegetation-loss pixels with the 2023–24 Hansen layer.
@@ -475,6 +477,7 @@ def run_screening(
     return result
 
 
+@timed('exports')
 def export_screening_vectors(result: ScreeningResult, directory: Path) -> tuple[Path, Path]:
     """Export screening polygons in WGS84 for dashboard and GIS use."""
     directory = Path(directory)

@@ -138,6 +138,9 @@ def initialise_earth_engine(project_id: str) -> Any:
         )
     try:
         import ee  # type: ignore
+        LOGGER.info("Initializing Earth Engine project=%s (RPC timeout 120s, max retries 2)", project_id)
+        ee.data.setDeadline(120_000)
+        ee.data.setMaxRetries(2)
         ee.Initialize(project=project_id)
         return ee
     except Exception as exc:  # EE emits several credential exception classes

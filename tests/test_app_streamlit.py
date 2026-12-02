@@ -25,7 +25,7 @@ def test_streamlit_synthetic_tabs_render_without_exceptions(tmp_path, monkeypatc
     """Exercise every rendered tab using deterministic offline artifacts."""
     monkeypatch.setattr(config, "CACHE_DIR", tmp_path / "cache")
 
-    def fake_run_pipeline(settings):
+    def fake_run_pipeline(settings, progress=None):
         root = Path(settings.output_directory)
         bundle = generate_synthetic_bundle(root / "input", PipelineSettings(scale_meters=30))
         screening = run_screening(bundle.stack_path, min_patch_pixels=1)

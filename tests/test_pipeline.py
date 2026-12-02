@@ -475,6 +475,26 @@ def test_app_cache_hit_reads_saved_screening_artifacts_only(tmp_path, monkeypatc
     assert loaded_screening.valid_mask.shape == screening.valid_mask.shape
     run_pipeline_mock.assert_not_called()
     screening_mock.assert_not_called()
+    # run_metadata.json duplicates run_config.json and is not consumed by the app.
+    (run_directory / "run_metadata.json").rename(run_directory / "metadata_alias.saved.json")
+    _run_or_load(parameters, "fixture-project")
+    run_pipeline_mock.assert_not_called()
+    # Legacy arrays are repaired locally; corrupt caches and live misses cannot ingest silently.
+    arrays = screening_directory / "screening_arrays.npz"
+    arrays.rename(screening_directory / "original_arrays.npz")
+    _run_or_load(parameters, "fixture-project")
+    assert arrays.is_file()
+    _run_or_load(parameters, "fixture-project")
+    run_pipeline_mock.assert_not_called()
+    arrays.write_bytes(b"corrupt fixture")
+    with pytest.raises((ValueError, OSError)):
+        _run_or_load(parameters, "fixture-project")
+    run_pipeline_mock.assert_not_called()
+    live_parameters = {**parameters, "data_mode": "live", "synthetic": False}
+    with pytest.raises(ValueError, match="Live cache miss"):
+        _run_or_load(live_parameters, "fixture-project")
+    run_pipeline_mock.assert_not_called()
+
 
 
 def test_validate_official_esz_fixture_checks_crs_area_and_overlap(tmp_path) -> None:

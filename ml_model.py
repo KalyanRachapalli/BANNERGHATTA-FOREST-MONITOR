@@ -53,6 +53,7 @@ from config import (
 )
 from feature_policy import assert_features_precede_t0
 from field_exports import enrich_patrol_zones
+from performance import measure, timed
 from screening import ScreeningResult
 from toa_stratification import (
     fallback_share_bin,
@@ -153,6 +154,7 @@ def _prior_spectral_indices(annual_directory: Path, t0: str, shape: tuple[int, i
     return ndvi_mean, ndbi_mean, f"{used[0]}-01-01", f"{used[-1]}-04-30"
 
 
+@timed('driver stack')
 def build_driver_stack(stack_path: Path, roads_path: Path, screening: ScreeningResult,
                        pixel_limit: int = MAX_DISTANCE_GRID_PIXELS,
                        boundaries_path: Path | None = None, include_osm_roads: bool = True,
@@ -277,6 +279,7 @@ def _purge_nearby_training(train_indices: np.ndarray, validation_indices: np.nda
     return train_indices[distances > gap_meters]
 
 
+@timed('sampling')
 def _balanced_samples(labels: np.ndarray, valid: np.ndarray, transform: rasterio.Affine, total_samples: int, block_size: int, cap_fraction: float, seed: int, min_distance_m: float | None = None) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
     """Select balanced pixels, cap block contributions, and enforce spacing."""
     rng = np.random.default_rng(seed)
@@ -360,6 +363,7 @@ def _scores(y_true: np.ndarray, probabilities: np.ndarray) -> dict[str, Any]:
     }
 
 
+@timed('block-size sensitivity/bootstrap')
 def _block_sensitivity(x: np.ndarray, y: np.ndarray, xy: np.ndarray, block_sizes: list[int],
                        seed: int, parameters: dict[str, Any]) -> list[dict[str, Any]]:
     """Refit across block choices and obtain group-cluster bootstrap AUC intervals."""
@@ -385,7 +389,7 @@ def _block_sensitivity(x: np.ndarray, y: np.ndarray, xy: np.ndarray, block_sizes
         if np.unique(y[valid_idx]).size < 2 or np.unique(y[train_idx]).size < 2:
             output.append({"block_size_m": size, "status": "insufficient_classes_after_buffer"})
             continue
-        model = RandomForestClassifier(**parameters, class_weight="balanced", random_state=seed + variant, n_jobs=-1)
+        model = RandomForestClassifier(**parameters, class_weight="balanced", random_state=seed + variant, n_jobs=1)
         model.fit(x[train_idx], y[train_idx])
         prediction = model.predict_proba(x[valid_idx])[:, 1]
         auc = float(roc_auc_score(y[valid_idx], prediction))
@@ -481,117 +485,122 @@ def train_spatial_model(drivers: DriverStack, screening: ScreeningResult, total_
         train_mask[purged_train] = True
     if np.unique(y[train_mask]).size < 2:
         raise ValueError("Spatial hold-out left fewer than two training classes; adjust AOI or sampling settings.")
-    model = RandomForestClassifier(n_estimators=100, random_state=seed, n_jobs=-1, class_weight="balanced")
-    model.fit(x[train_mask], y[train_mask])
-    cv_summary: dict[str, dict[str, float | None]] = {}
-    fold_details: list[dict[str, Any]] = []
-    comparison_folds: dict[str, list[dict[str, Any]]] = {}
-    strata_truth: list[np.ndarray] = []
-    strata_probability: list[np.ndarray] = []
-    strata_share: list[np.ndarray] = []
-    strata_groups: list[np.ndarray] = []
-    pixel_fallback_share = sampled_fallback_shares(annual_directory, rows, cols) if annual_directory else None
-    skipped_folds: list[dict[str, Any]] = []
-    remaining_groups = np.unique(groups[train_mask])
-    splits = min(5, remaining_groups.size)
-    if splits >= 2:
-        if splits < 5:
-            LOGGER.warning("Reducing spatial CV folds to %d because blocks are scarce.", splits)
-            low_confidence = True
-        fold_scores: list[dict[str, Any]] = []
-        road_idx = [i for i, name in enumerate(drivers.names) if name == "distance_to_roads_m"]
-        group_masks = {
-            "rf_without_buffer_edge": [i for i, name in enumerate(drivers.names) if name != "distance_to_buffer_edge_m"],
-            "rf_without_roads": [i for i, name in enumerate(drivers.names) if name != "distance_to_roads_m"],
-            "rf_without_spectral": list(range(len(drivers.names))),
-            "rf_without_terrain": [i for i, name in enumerate(drivers.names) if name not in {"slope_deg", "elevation_m"}],
-            "rf_without_historical_clearing": [i for i, name in enumerate(drivers.names) if "historical" not in name],
-        }
-        if "distance_to_buffer_edge_m" in drivers.names:
-            group_masks["rf_without_buffer_edge"] = [i for i, name in enumerate(drivers.names) if name != "distance_to_buffer_edge_m"]
-        spectral_names = {"ndvi_baseline", "ndbi_baseline"}
-        group_masks["rf_without_spectral"] = [i for i, name in enumerate(drivers.names) if name not in spectral_names]
-        for feature_index, feature_name in enumerate(drivers.names):
-            group_masks[f"rf_without_{feature_name}"] = [i for i in range(len(drivers.names)) if i != feature_index]
-        outer_indices = np.flatnonzero(train_mask)
-        outer_groups = groups[outer_indices]
-        repeated_splits: list[tuple[np.ndarray, np.ndarray]] = []
-        for repeat in range(3):
-            shuffled_groups = np.random.default_rng(seed + repeat).permutation(np.unique(outer_groups))
-            for held_groups in np.array_split(shuffled_groups, splits):
-                validation_index = np.flatnonzero(np.isin(outer_groups, held_groups))
-                training_index = np.flatnonzero(~np.isin(outer_groups, held_groups))
-                training_index = _purge_nearby_training(training_index, validation_index,
-                                                        xy[outer_indices], buffer_gap_meters)
-                if training_index.size and np.unique(y[outer_indices[training_index]]).size == 2 and np.unique(y[outer_indices[validation_index]]).size == 2:
-                    repeated_splits.append((training_index, validation_index))
-                else:
-                    skipped_folds.append({"repeat": repeat + 1, "fold": len(skipped_folds) + 1,
-                                          "reason": "one class absent after spatial buffer purge",
-                                          "training_pixels": int(training_index.size),
-                                          "validation_pixels": int(validation_index.size)})
-        for repeat_fold, (train_index, validation_index) in enumerate(repeated_splits):
-            outer_train_index, outer_valid_index = outer_indices[train_index], outer_indices[validation_index]
-            x_train, x_valid = x[outer_train_index], x[outer_valid_index]
-            y_train, y_valid = y[outer_train_index], y[outer_valid_index]
-            fold_model = RandomForestClassifier(n_estimators=100, max_depth=10, min_samples_leaf=2,
-                                                random_state=seed + repeat_fold, n_jobs=-1, class_weight="balanced")
-            fold_model.fit(x_train, y_train)
-            fold_score = _scores(y_valid, fold_model.predict_proba(x_valid)[:, 1])
-            fold_score["repeat_fold"] = repeat_fold
-            fold_scores.append(fold_score)
-            if pixel_fallback_share is not None:
-                strata_truth.append(y_valid)
-                strata_probability.append(fold_model.predict_proba(x_valid)[:, 1])
-                strata_share.append(pixel_fallback_share[outer_valid_index])
-                strata_groups.append(groups[outer_valid_index])
-            edge_idx = [i for i, name in enumerate(drivers.names) if name == "distance_to_forest_edge_m"]
-            comparators: dict[str, tuple[Any, list[int]]] = {
-                "distance_to_road_only": (LogisticRegression(class_weight="balanced", max_iter=500), road_idx),
-                "forest_edge_only": (LogisticRegression(class_weight="balanced", max_iter=500), edge_idx),
-                "logistic_all_features": (LogisticRegression(class_weight="balanced", max_iter=500), list(range(x.shape[1]))),
-                "random_score_control": (DummyClassifier(strategy="uniform", random_state=seed), list(range(x.shape[1]))),
-                "hist_gradient_boosting": (HistGradientBoostingClassifier(max_iter=100, learning_rate=0.08,
-                    max_leaf_nodes=15, l2_regularization=1.0, random_state=seed + repeat_fold), list(range(x.shape[1]))),
+    # Sequential jobs avoid repeated joblib dispatch costs on these small spatial fits.
+    # Keep samples, seeds, folds, estimators and evaluation repetitions unchanged.
+    with measure('spatial CV'):
+        model = RandomForestClassifier(n_estimators=100, random_state=seed, n_jobs=1, class_weight="balanced")
+        model.fit(x[train_mask], y[train_mask])
+        cv_summary: dict[str, dict[str, float | None]] = {}
+        fold_details: list[dict[str, Any]] = []
+        comparison_folds: dict[str, list[dict[str, Any]]] = {}
+        strata_truth: list[np.ndarray] = []
+        strata_probability: list[np.ndarray] = []
+        strata_share: list[np.ndarray] = []
+        strata_groups: list[np.ndarray] = []
+        pixel_fallback_share = sampled_fallback_shares(annual_directory, rows, cols) if annual_directory else None
+        skipped_folds: list[dict[str, Any]] = []
+        remaining_groups = np.unique(groups[train_mask])
+        splits = min(5, remaining_groups.size)
+        if splits >= 2:
+            if splits < 5:
+                LOGGER.warning("Reducing spatial CV folds to %d because blocks are scarce.", splits)
+                low_confidence = True
+            fold_scores: list[dict[str, Any]] = []
+            road_idx = [i for i, name in enumerate(drivers.names) if name == "distance_to_roads_m"]
+            group_masks = {
+                "rf_without_buffer_edge": [i for i, name in enumerate(drivers.names) if name != "distance_to_buffer_edge_m"],
+                "rf_without_roads": [i for i, name in enumerate(drivers.names) if name != "distance_to_roads_m"],
+                "rf_without_spectral": list(range(len(drivers.names))),
+                "rf_without_terrain": [i for i, name in enumerate(drivers.names) if name not in {"slope_deg", "elevation_m"}],
+                "rf_without_historical_clearing": [i for i, name in enumerate(drivers.names) if "historical" not in name],
             }
-            for comparison_name, feature_indices in group_masks.items():
-                if feature_indices and len(feature_indices) < x.shape[1]:
-                    comparators[comparison_name] = (RandomForestClassifier(n_estimators=100, class_weight="balanced", random_state=seed, n_jobs=-1), feature_indices)
-            for label, (comparator, indices) in comparators.items():
-                if not indices or len(np.unique(y_train)) < 2 or len(np.unique(y_valid)) < 2:
-                    continue
-                comparator.fit(x_train[:, indices], y_train)
-                values = comparator.predict_proba(x_valid[:, indices])[:, 1] if hasattr(comparator, "predict_proba") else comparator.decision_function(x_valid[:, indices])
-                if label == "hist_gradient_boosting":
-                    values = 1.0 / (1.0 + np.exp(-values))
-                score = _scores(y_valid, values)
-                comparison_folds.setdefault(label, []).append(score)
-        fold_details = fold_scores
-        for metric in ("accuracy", "precision", "recall", "f1", "roc_auc", "pr_auc", "top_5pct_capture", "top_10pct_capture", "top_20pct_capture", "precision_at_5pct", "precision_at_10pct", "precision_at_20pct"):
-            values = [score[metric] for score in fold_scores if score[metric] is not None]
-            cv_summary[metric] = {"mean": float(np.mean(values)) if values else None, "std": float(np.std(values)) if values else None}
-    else:
-        LOGGER.warning("Too few spatial blocks for GroupKFold validation.")
-        low_confidence = True
-        repeated_splits = []
-    tuning: dict[str, Any] = {"status": "unavailable", "reason": "Insufficient buffered spatial folds."}
-    if splits >= 2 and len(repeated_splits) >= 2 and np.unique(y[train_mask]).size == 2:
-        search_folds = repeated_splits[:min(5, len(repeated_splits))]
-        search = RandomizedSearchCV(
-            RandomForestClassifier(class_weight="balanced", random_state=seed, n_jobs=1),
-            param_distributions={"n_estimators": [100, 150, 200], "max_depth": [None, 8, 12],
-                                 "min_samples_leaf": [1, 2, 4], "max_features": ["sqrt", 0.8]},
-            n_iter=4, scoring="roc_auc", cv=search_folds, random_state=seed,
-            n_jobs=-1, refit=True, error_score="raise",
-        )
-        try:
-            search.fit(x[train_mask], y[train_mask])
-            model = search.best_estimator_
-            tuning = {"status": "ok", "best_parameters": search.best_params_,
-                      "buffered_group_cv_roc_auc": float(search.best_score_),
-                      "candidate_fits": int(search.n_iter * len(search_folds))}
-        except (ValueError, RuntimeError) as exc:
-            tuning = {"status": "unavailable", "reason": f"Randomized search failed: {exc}"}
+            if "distance_to_buffer_edge_m" in drivers.names:
+                group_masks["rf_without_buffer_edge"] = [i for i, name in enumerate(drivers.names) if name != "distance_to_buffer_edge_m"]
+            spectral_names = {"ndvi_baseline", "ndbi_baseline"}
+            group_masks["rf_without_spectral"] = [i for i, name in enumerate(drivers.names) if name not in spectral_names]
+            for feature_index, feature_name in enumerate(drivers.names):
+                group_masks[f"rf_without_{feature_name}"] = [i for i in range(len(drivers.names)) if i != feature_index]
+            outer_indices = np.flatnonzero(train_mask)
+            outer_groups = groups[outer_indices]
+            repeated_splits: list[tuple[np.ndarray, np.ndarray]] = []
+            for repeat in range(3):
+                shuffled_groups = np.random.default_rng(seed + repeat).permutation(np.unique(outer_groups))
+                for held_groups in np.array_split(shuffled_groups, splits):
+                    validation_index = np.flatnonzero(np.isin(outer_groups, held_groups))
+                    training_index = np.flatnonzero(~np.isin(outer_groups, held_groups))
+                    training_index = _purge_nearby_training(training_index, validation_index,
+                                                            xy[outer_indices], buffer_gap_meters)
+                    if training_index.size and np.unique(y[outer_indices[training_index]]).size == 2 and np.unique(y[outer_indices[validation_index]]).size == 2:
+                        repeated_splits.append((training_index, validation_index))
+                    else:
+                        skipped_folds.append({"repeat": repeat + 1, "fold": len(skipped_folds) + 1,
+                                              "reason": "one class absent after spatial buffer purge",
+                                              "training_pixels": int(training_index.size),
+                                              "validation_pixels": int(validation_index.size)})
+            for repeat_fold, (train_index, validation_index) in enumerate(repeated_splits):
+                outer_train_index, outer_valid_index = outer_indices[train_index], outer_indices[validation_index]
+                x_train, x_valid = x[outer_train_index], x[outer_valid_index]
+                y_train, y_valid = y[outer_train_index], y[outer_valid_index]
+                fold_model = RandomForestClassifier(n_estimators=100, max_depth=10, min_samples_leaf=2,
+                                                    random_state=seed + repeat_fold, n_jobs=1, class_weight="balanced")
+                fold_model.fit(x_train, y_train)
+                fold_score = _scores(y_valid, fold_model.predict_proba(x_valid)[:, 1])
+                fold_score["repeat_fold"] = repeat_fold
+                fold_scores.append(fold_score)
+                if pixel_fallback_share is not None:
+                    strata_truth.append(y_valid)
+                    strata_probability.append(fold_model.predict_proba(x_valid)[:, 1])
+                    strata_share.append(pixel_fallback_share[outer_valid_index])
+                    strata_groups.append(groups[outer_valid_index])
+                edge_idx = [i for i, name in enumerate(drivers.names) if name == "distance_to_forest_edge_m"]
+                comparators: dict[str, tuple[Any, list[int]]] = {
+                    "distance_to_road_only": (LogisticRegression(class_weight="balanced", max_iter=500), road_idx),
+                    "forest_edge_only": (LogisticRegression(class_weight="balanced", max_iter=500), edge_idx),
+                    "logistic_all_features": (LogisticRegression(class_weight="balanced", max_iter=500), list(range(x.shape[1]))),
+                    "random_score_control": (DummyClassifier(strategy="uniform", random_state=seed), list(range(x.shape[1]))),
+                    "hist_gradient_boosting": (HistGradientBoostingClassifier(max_iter=100, learning_rate=0.08,
+                        max_leaf_nodes=15, l2_regularization=1.0, random_state=seed + repeat_fold), list(range(x.shape[1]))),
+                }
+                for comparison_name, feature_indices in group_masks.items():
+                    if feature_indices and len(feature_indices) < x.shape[1]:
+                        comparators[comparison_name] = (RandomForestClassifier(n_estimators=100, class_weight="balanced", random_state=seed, n_jobs=1), feature_indices)
+                for label, (comparator, indices) in comparators.items():
+                    if not indices or len(np.unique(y_train)) < 2 or len(np.unique(y_valid)) < 2:
+                        continue
+                    with measure("HGB comparison" if label == "hist_gradient_boosting" else "ablations/comparators"):
+                        comparator.fit(x_train[:, indices], y_train)
+                        values = comparator.predict_proba(x_valid[:, indices])[:, 1] if hasattr(comparator, "predict_proba") else comparator.decision_function(x_valid[:, indices])
+                        if label == "hist_gradient_boosting":
+                            values = 1.0 / (1.0 + np.exp(-values))
+                        score = _scores(y_valid, values)
+                        comparison_folds.setdefault(label, []).append(score)
+            fold_details = fold_scores
+            for metric in ("accuracy", "precision", "recall", "f1", "roc_auc", "pr_auc", "top_5pct_capture", "top_10pct_capture", "top_20pct_capture", "precision_at_5pct", "precision_at_10pct", "precision_at_20pct"):
+                values = [score[metric] for score in fold_scores if score[metric] is not None]
+                cv_summary[metric] = {"mean": float(np.mean(values)) if values else None, "std": float(np.std(values)) if values else None}
+        else:
+            LOGGER.warning("Too few spatial blocks for GroupKFold validation.")
+            low_confidence = True
+            repeated_splits = []
+    with measure('randomized search'):
+        tuning: dict[str, Any] = {"status": "unavailable", "reason": "Insufficient buffered spatial folds."}
+        if splits >= 2 and len(repeated_splits) >= 2 and np.unique(y[train_mask]).size == 2:
+            search_folds = repeated_splits[:min(5, len(repeated_splits))]
+            search = RandomizedSearchCV(
+                RandomForestClassifier(class_weight="balanced", random_state=seed, n_jobs=1),
+                param_distributions={"n_estimators": [100, 150, 200], "max_depth": [None, 8, 12],
+                                     "min_samples_leaf": [1, 2, 4], "max_features": ["sqrt", 0.8]},
+                n_iter=4, scoring="roc_auc", cv=search_folds, random_state=seed,
+                n_jobs=1, refit=True, error_score="raise",
+            )
+            try:
+                search.fit(x[train_mask], y[train_mask])
+                model = search.best_estimator_
+                tuning = {"status": "ok", "best_parameters": search.best_params_,
+                          "buffered_group_cv_roc_auc": float(search.best_score_),
+                          "candidate_fits": int(search.n_iter * len(search_folds))}
+            except (ValueError, RuntimeError) as exc:
+                tuning = {"status": "unavailable", "reason": f"Randomized search failed: {exc}"}
     final_parameters_for_eval = tuning.get("best_parameters", {"n_estimators": 100, "max_depth": 10, "min_samples_leaf": 2})
     sensitivity_sizes = [1_000, 2_000, 5_000]
     block_sensitivity = _block_sensitivity(x, y, xy, sensitivity_sizes, seed, final_parameters_for_eval)
@@ -601,10 +610,11 @@ def train_spatial_model(drivers: DriverStack, screening: ScreeningResult, total_
         LOGGER.warning("Hold-out contains one class; permutation importance and ROC-AUC are unavailable.")
         low_confidence = True
     importance: list[dict[str, float | str | None]] = [{"driver": name, "impurity_importance": float(value), "permutation_importance": None} for name, value in zip(drivers.names, model.feature_importances_)]
-    if holdout["roc_auc"] is not None:
-        permutation = permutation_importance(model, x[test_mask], y[test_mask], scoring="roc_auc", n_repeats=8, random_state=seed, n_jobs=-1)
-        for row, value in zip(importance, permutation.importances_mean):
-            row["permutation_importance"] = float(value)
+    with measure('importance'):
+        if holdout["roc_auc"] is not None:
+            permutation = permutation_importance(model, x[test_mask], y[test_mask], scoring="roc_auc", n_repeats=8, random_state=seed, n_jobs=1)
+            for row, value in zip(importance, permutation.importances_mean):
+                row["permutation_importance"] = float(value)
     comparison_summary = {name: {metric: {"mean": float(np.mean([s[metric] for s in scores if s.get(metric) is not None])) if any(s.get(metric) is not None for s in scores) else None, "std": float(np.std([s[metric] for s in scores if s.get(metric) is not None])) if any(s.get(metric) is not None for s in scores) else None} for metric in ("roc_auc", "pr_auc", "top_5pct_capture", "top_10pct_capture", "top_20pct_capture", "precision_at_5pct", "precision_at_10pct", "precision_at_20pct")} for name, scores in comparison_folds.items()}
     comparison_summary["random_forest_all_features"] = {metric: cv_summary.get(metric) for metric in ("roc_auc", "pr_auc", "top_5pct_capture", "top_10pct_capture", "top_20pct_capture", "precision_at_5pct", "precision_at_10pct", "precision_at_20pct")}
     for name, reason in {
@@ -631,7 +641,7 @@ def train_spatial_model(drivers: DriverStack, screening: ScreeningResult, total_
         )
     # The production model learns from all balanced samples after validation.
     final_parameters = tuning.get("best_parameters", {"n_estimators": 100, "max_depth": 10, "min_samples_leaf": 2})
-    final_model = RandomForestClassifier(**final_parameters, random_state=seed, n_jobs=-1, class_weight="balanced")
+    final_model = RandomForestClassifier(**final_parameters, random_state=seed, n_jobs=1, class_weight="balanced")
     final_model.fit(x, y)
     return final_model, metrics, importance
 
@@ -668,7 +678,7 @@ def train_domain_model(drivers: DriverStack, screening: ScreeningResult, domain:
     if np.unique(y[train_mask]).size < 2:
         train_mask = np.ones(y.shape, dtype=bool)
         test_mask = np.zeros(y.shape, dtype=bool)
-    model = RandomForestClassifier(n_estimators=100, class_weight="balanced", random_state=seed, n_jobs=-1)
+    model = RandomForestClassifier(n_estimators=100, class_weight="balanced", random_state=seed, n_jobs=1)
     model.fit(x[train_mask], y[train_mask])
     holdout = _scores(y[test_mask], model.predict_proba(x[test_mask])[:, 1]) if test_mask.any() and np.unique(y[test_mask]).size == 2 else {"status": "insufficient_spatial_holdout_classes"}
     prediction_drivers = DriverStack(drivers.data, drivers.names, drivers.valid_mask & domain_mask,
@@ -679,6 +689,7 @@ def train_domain_model(drivers: DriverStack, screening: ScreeningResult, domain:
                                        "score_interpretation": "domain-specific empirical percentile rank, not calibrated probability"}
 
 
+@timed('exports')
 def predict_probability_raster(model: RandomForestClassifier, drivers: DriverStack, output_path: Path, chunk_rows: int = 1_024) -> Path:
     """Write an empirical 0–100 percentile-rank raster (not calibrated probabilities)."""
     output_path = Path(output_path)
@@ -722,6 +733,7 @@ def predict_probability_raster(model: RandomForestClassifier, drivers: DriverSta
     return output_path
 
 
+@timed('exports')
 def predict_uncertainty_raster(model: RandomForestClassifier, drivers: DriverStack, output_path: Path, chunk_rows: int = 512) -> Path:
     """Write per-pixel standard deviation across tree votes (rank uncertainty)."""
     output_path = Path(output_path)
@@ -764,6 +776,7 @@ def build_bivariate_priority_raster(rank_path: Path, uncertainty_path: Path, out
     return Path(output_path)
 
 
+@timed('exports')
 def vectorize_high_zones(probability_path: Path, high_threshold: float = 70.0, min_area_hectares: float = 0.25) -> gpd.GeoDataFrame:
     """Smooth and vectorize high-susceptibility zones using the raster transform."""
     with rasterio.open(Path(probability_path)) as dataset:
@@ -787,6 +800,7 @@ def vectorize_high_zones(probability_path: Path, high_threshold: float = 70.0, m
         return gpd.GeoDataFrame(records, geometry="geometry", crs=dataset.crs)
 
 
+@timed('model orchestration')
 def run_susceptibility_model(stack_path: Path, roads_path: Path, screening: ScreeningResult,
                              output_directory: Path, total_samples: int = DEFAULT_TOTAL_SAMPLES,
                              high_threshold: float = 70.0, transition_years: int = 2,

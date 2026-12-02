@@ -12,3 +12,12 @@ Last updated: 2026-12-02
 - [x] T8 Documentation — **DONE** (2026-12-02). README, MODEL_CARD, SUMMARY, and evaluation_summary align to verified T3–T7 behavior, current saved live metrics, claim limits, and remaining input requirements. Final full pytest `42 passed in 95.56s`; Ruff `All checks passed!`; CI-target Mypy `Success: no issues found in 2 source files`; `git diff --check` passed.
 
 Git history recovered: T1 (`7972ecd`) and T2 (`bc8dc06`) are committed; T3 boundary changes were present as uncommitted work.
+
+
+## Performance regression investigation — 2026-12-02
+
+- [x] **DONE**: measured all stages in new synthetic 30 m and 20 m output folders, with recurring 120 s faulthandler dumps and 600 s verifier ceiling. Baselines 42.434/54.314 s; final 31.436/47.906 s. No synthetic hang reproduced. Numeric metrics match exactly at both scales; full comparison normalizes only baseline text encoding and output paths.
+- Confirmed cache regression: missing screening arrays triggered full live pipeline invocation in an isolated mock audit. A second unnecessary required file (`run_metadata.json`, unused alias) also invalidated the actual saved live cache. Removed the alias requirement, added local one-time array repair, explicit cache inventory logs, visible corrupt-cache failures, download opt-in, saved-live selection and stage status. Widget reruns no longer auto-rebuild missing artifacts.
+- Spatial RF/search/permutation jobs run sequentially; all evaluation settings and algorithms are retained. Main measured cost remains repeated ablation/comparator fits. RPCs now have a 120 s deadline and two retries; existing tile downloads retain bounded retries.
+- Final checks: `42 passed in 75.39s`; Ruff `All checks passed!`; Mypy `Success: no issues found in 2 source files`; final targeted four-tab AppTest and cache checks `2 passed, 29 deselected in 14.56s` (AppTest call 6.57 s). Actual saved-live copy also loaded with zero pipeline calls. Fresh live verification remains blocked by missing `GEE_PROJECT_ID` / Earth Engine credentials.
+- Evidence, complete stage tables, raw-output tails, metric comparison and remaining limits: `PERFORMANCE_REPORT.md`. Raw logs: `.cache/performance-evidence-20261202/`; all prior caches/work/venv preserved.

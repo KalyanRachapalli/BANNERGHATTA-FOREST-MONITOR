@@ -5,6 +5,7 @@ from pathlib import Path
 
 from config import PipelineSettings
 from gee_pipeline import build_gee_bundle, refresh_hansen_reference
+from performance import timed
 from synthetic_data import (
     ArtifactBundle,
     generate_synthetic_bundle,
@@ -12,6 +13,7 @@ from synthetic_data import (
 )
 
 
+@timed('ingest')
 def load_inputs(mode: str, output_directory: Path, pipeline_settings: PipelineSettings,
                 past_date, current_date, same_season: bool = False,
                 precomputed_directory: Path | None = None, reuse_live_input: bool = False) -> ArtifactBundle:

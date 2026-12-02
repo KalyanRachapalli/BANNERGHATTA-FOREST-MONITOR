@@ -2,10 +2,12 @@
 from __future__ import annotations
 
 import argparse
+import faulthandler
 import json
 import logging
 import os
 import tempfile
+import threading
 from datetime import date
 from pathlib import Path
 from typing import Any
@@ -37,6 +39,13 @@ def main() -> int:
     parser.add_argument("--same-season", action="store_true", help="Align the second composite to the first date's month and day.")
     parser.add_argument("--robust-mad", action="store_true", help="Use exploratory per-run median/MAD thresholds instead of fixed thresholds.")
     args = parser.parse_args()
+    faulthandler.dump_traceback_later(120, repeat=True)
+    def stop_overrun():
+        faulthandler.dump_traceback(all_threads=True)
+        os._exit(124)
+    watchdog = threading.Timer(600, stop_overrun)
+    watchdog.daemon = True
+    watchdog.start()
     logging.basicConfig(level=logging.INFO, format="%(levelname)s %(name)s: %(message)s")
     if args.output is None:
         output = Path(tempfile.mkdtemp(prefix="verify-pipeline-", dir=CACHE_DIR if CACHE_DIR.exists() else None))
@@ -105,4 +114,7 @@ def main() -> int:
 
 
 if __name__ == "__main__":
-    raise SystemExit(main())
+    try:
+        raise SystemExit(main())
+    finally:
+        faulthandler.cancel_dump_traceback_later()

@@ -47,7 +47,7 @@ from run_metadata import (
     tag_run_artifact,
     update_validation_status,
 )
-from screening import load_screening_artifacts
+from screening import load_screening_artifacts, run_screening, save_screening_artifacts
 from synthetic_data import (
     ArtifactBundle,
     artifact_bundle,
@@ -160,22 +160,38 @@ def _required_run_artifacts(run_directory: Path) -> tuple[Path, ...]:
         model_directory / "rank_uncertainty_bivariate.tif",
         metrics_path, probability_path,
         Path(run_directory) / "run_config.json", Path(run_directory) / "run_manifest.json",
-        Path(run_directory) / "run_metadata.json",
     )
 
 
-def _run_or_load(parameters: dict[str, Any], gee_project_id: str) -> tuple[ArtifactBundle, Path, dict[str, Any], list[dict[str, Any]], Any]:
+def _run_or_load(parameters: dict[str, Any], gee_project_id: str, *, allow_live: bool = False, progress=None) -> tuple[ArtifactBundle, Path, dict[str, Any], list[dict[str, Any]], Any]:
     """Build inputs and model outputs once for an upstream-parameter hash."""
-    run_directory = CACHE_DIR / "runs" / _parameter_hash(parameters)
+    run_directory = Path(parameters["saved_run_directory"]) if parameters.get("saved_run_directory") else CACHE_DIR / "runs" / _parameter_hash(parameters)
     bundle = artifact_bundle(run_directory / "input")
     output_directory, probability_path, metrics_path = _pipeline_paths(run_directory)
     official_esz_path = Path(parameters["official_esz_path"]) if parameters.get("official_esz_path") else None
     settings = PipelineSettings(gee_project_id=gee_project_id, scale_meters=int(parameters["scale_meters"]),
                                 official_esz_path=official_esz_path)
     screening_directory = run_directory / "screening"
-    if not all(path.is_file() for path in _required_run_artifacts(run_directory)):
-        run_directory.mkdir(parents=True, exist_ok=True)
+    required = _required_run_artifacts(run_directory)
+    missing = [path for path in required if not path.is_file()]
+    LOGGER.info("Run cache hash=%s path=%s found=%s missing=%s", _parameter_hash(parameters),
+                run_directory, [str(p) for p in required if p.is_file()], [str(p) for p in missing])
+    arrays_path = screening_directory / "screening_arrays.npz"
+    if missing == [arrays_path]:
+        LOGGER.warning("Legacy cache: regenerating screening arrays locally once; model and inputs are reused.")
+        st.info("Updating this older cache once: regenerating screening arrays locally from its saved raster.")
+        screening = run_screening(bundle.stack_path, float(parameters["dndvi"]), float(parameters["dndbi"]),
+                                  robust_mad=bool(parameters.get("robust_mad", False)))
+        save_screening_artifacts(screening, screening_directory)
+        missing = []
+    if missing:
         data_mode = parameters.get("data_mode", "synthetic")
+        if parameters.get("saved_run_directory"):
+            raise ValueError("Saved run is incomplete: " + ", ".join(str(p) for p in missing))
+        if data_mode == "live" and not allow_live:
+            raise ValueError("Live cache miss: enable 'Allow new Earth Engine downloads' and select Run analysis, or load the saved live run.")
+        st.info("Cache miss: building a new run. Missing: " + ", ".join(p.name for p in missing))
+        run_directory.mkdir(parents=True, exist_ok=True)
         result = run_pipeline(RunSettings(
             pipeline=settings, output_directory=run_directory, mode=data_mode,
             past_date=parameters["past_date"], current_date=parameters["current_date"],
@@ -188,24 +204,10 @@ def _run_or_load(parameters: dict[str, Any], gee_project_id: str) -> tuple[Artif
             transition_years=int(parameters.get("transition_years", 2)),
             include_osm_roads=bool(parameters.get("include_osm_roads", True)),
             precomputed_directory=Path(parameters["precomputed_directory"]) if parameters.get("precomputed_directory") else None,
-        ))
+        ), **({"progress": progress} if progress else {}))
         return result.bundle, result.model.probability_path, result.model.metrics, result.model.feature_importance, result.screening
-    try:
-        screening = load_screening_artifacts(bundle.stack_path, screening_directory)
-    except (OSError, ValueError):
-        result = run_pipeline(RunSettings(
-            pipeline=settings, output_directory=run_directory, mode=parameters.get("data_mode", "synthetic"),
-            past_date=parameters["past_date"], current_date=parameters["current_date"],
-            selected_current_date=parameters.get("selected_current_date"),
-            same_season=bool(parameters.get("same_season", False)),
-            dndvi=float(parameters["dndvi"]), dndbi=float(parameters["dndbi"]),
-            robust_mad=bool(parameters.get("robust_mad", False)),
-            medium_threshold=float(parameters["medium_threshold"]), high_threshold=float(parameters["high_threshold"]),
-            samples=int(parameters["samples"]), transition_years=int(parameters.get("transition_years", 2)),
-            include_osm_roads=bool(parameters.get("include_osm_roads", True)),
-            precomputed_directory=Path(parameters["precomputed_directory"]) if parameters.get("precomputed_directory") else None,
-        ))
-        return result.bundle, result.model.probability_path, result.model.metrics, result.model.feature_importance, result.screening
+    # A corrupt cache must report the error rather than silently launching ingestion.
+    screening = load_screening_artifacts(bundle.stack_path, screening_directory)
     importance_path = output_directory / "feature_importance.json"
     metrics = json.loads(metrics_path.read_text(encoding="utf-8"))
     importance = json.loads(importance_path.read_text(encoding="utf-8")) if importance_path.exists() else []
@@ -506,6 +508,9 @@ def main() -> None:
         if data_mode == "Precomputed local bundle" and not precomputed_directory.strip():
             st.info("Enter the folder path for a precomputed bundle before running.")
         run_requested = st.button("Run analysis", type="primary", use_container_width=True)
+        allow_live = st.checkbox("Allow new Earth Engine downloads", value=False,
+                                 help="Required before a live cache miss can download imagery and retrain.")
+        load_saved = st.button("Load saved live run", disabled=not (CACHE_DIR / "live-final-20m" / "run_config.json").is_file())
         if st.button("Clear cache"):
             cache_runs = CACHE_DIR / "runs"
             if cache_runs.exists():
@@ -521,17 +526,52 @@ def main() -> None:
         except ValueError:
             effective_comparison_date = comparison_date.replace(month=2, day=28)
     parameters = {"past_date": past_date.isoformat(), "current_date": effective_comparison_date.isoformat(), "selected_current_date": comparison_date.isoformat(), "same_season": same_season, "transition_years": transition_years, "buffer_meters": 5_000, "dndvi": dndvi, "dndbi": dndbi, "robust_mad": robust_mad, "medium_threshold": medium_threshold, "high_threshold": high_threshold, "samples": int(samples), "scale_meters": scale, "synthetic": synthetic, "include_osm_roads": include_osm_roads, "official_esz_path": official_esz_path, "data_mode": "synthetic" if synthetic else ("precomputed" if data_mode == "Precomputed local bundle" else "live"), "precomputed_directory": precomputed_directory}
+    if not run_requested and not load_saved and st.session_state.get("saved_parameters"):
+        parameters = st.session_state["saved_parameters"]
+    if load_saved:
+        saved_directory = CACHE_DIR / "live-final-20m"
+        saved_config = json.loads((saved_directory / "run_config.json").read_text(encoding="utf-8"))
+        dates = saved_config["actual_comparison_dates"]
+        saved_model = saved_config["model"]
+        thresholds = saved_config["thresholds"]
+        parameters.update(
+            past_date=dates["first"], current_date=dates["second"],
+            selected_current_date=saved_config["selected_dates"]["second"],
+            same_season=saved_config["same_season_mode"],
+            scale_meters=saved_config["grid"]["scale_m"],
+            samples=saved_model["training_sample_target"],
+            include_osm_roads=saved_model["current_osm_road_distance_included"],
+            transition_years=saved_model["temporal_transition_years"],
+            dndvi=thresholds["dndvi"], dndbi=thresholds["dndbi"],
+            medium_threshold=thresholds["medium_risk_percent"], high_threshold=thresholds["high_risk_percent"],
+        )
+        parameters["data_mode"] = "live"
+        parameters["synthetic"] = False
+        parameters["saved_run_directory"] = str(saved_directory)
+        st.session_state["saved_parameters"] = parameters.copy()
+        run_requested = True
+    elif run_requested:
+        st.session_state.pop("saved_parameters", None)
+    if parameters.get("saved_run_directory"):
+        synthetic = False
+        scale = int(parameters["scale_meters"])
+        st.info(f"Viewing saved live results: {parameters['past_date']} to {parameters['current_date']}; sidebar settings apply when Run analysis is selected.")
     state_key = "active_run"
     state_hash = _parameter_hash(parameters)
     active_run = st.session_state.get(state_key)
-    if active_run is not None and active_run[0] == state_hash:
+    if active_run is not None and active_run[0] == state_hash and not run_requested:
         active_run_directory = Path(active_run[2]).parent.parent
         if not all(path.is_file() for path in _required_run_artifacts(active_run_directory)):
-            run_requested = True
+            st.warning("Saved run artifacts are missing. Select Run analysis to repair or rebuild explicitly.")
+            return
     if run_requested:
         try:
-            with st.spinner("Building input data and training the spatial model…"):
-                bundle, probability_path, metrics, importance, screening = _run_or_load(parameters, gee_project_id)
+            with st.status("Loading or building analysis...", expanded=True) as status:
+                bundle, probability_path, metrics, importance, screening = _run_or_load(
+                    parameters, gee_project_id, allow_live=allow_live,
+                    progress=lambda stage: status.update(label=f"Running: {stage}"),
+                )
+                status.update(label="Analysis ready", state="complete")
             st.session_state[state_key] = (state_hash, bundle, probability_path, metrics, importance, screening)
         except EarthEngineSetupError as exc:
             st.error(str(exc))

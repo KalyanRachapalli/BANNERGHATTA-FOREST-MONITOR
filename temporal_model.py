@@ -21,6 +21,7 @@ from sklearn.metrics import (
 )
 
 from feature_policy import assert_features_precede_labels, assert_features_precede_t0
+from performance import timed
 
 TEMPORAL_FEATURES = ("slope_deg", "ndvi_prior_mean", "ndbi_prior_mean", "elevation_m", "distance_to_buffer_edge_m")
 
@@ -156,6 +157,7 @@ def _pair_samples(annual_directory: Path, pair: tuple[int, int], driver_data: np
     return np.concatenate(sampled_x), np.concatenate(sampled_y)
 
 
+@timed('temporal evaluation')
 def evaluate_temporal_series(annual_directory: Path, stack_path: Path, boundaries_path: Path, drivers: Any,
                              nodata: float = -9999.0, seed: int = 42, transition_years: int = 2) -> dict[str, Any]:
     """Evaluate requested-length pairs with leakage-safe temporal holdouts."""
