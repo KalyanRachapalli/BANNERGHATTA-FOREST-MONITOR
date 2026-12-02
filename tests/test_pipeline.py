@@ -62,7 +62,7 @@ def test_normalized_difference_zero_division_and_validity() -> None:
 
 def test_cause_display_uses_saved_polygon_attributes() -> None:
     loss = gpd.GeoDataFrame({"area_ha": [2.5], "probable_cause": ["fire candidate"],
-                             "cause_confidence": ["rule-based: low"], "cause_evidence": ["dNBR; FIRMS unavailable"]},
+                             "cause_confidence": ["rule-based: low"], "cause_evidence": [["dNBR", "FIRMS unavailable"]]},
                             geometry=[None])
     built = gpd.GeoDataFrame({"area_ha": [1.0], "probable_cause": ["quarry candidate"],
                               "cause_confidence": ["rule-based: medium"], "cause_evidence": ["NDBI; patch area"]},

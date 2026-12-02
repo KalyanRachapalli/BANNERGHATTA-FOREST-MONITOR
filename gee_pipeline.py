@@ -158,7 +158,7 @@ def _scl_mask_function(ee: Any) -> Any:
         scl = image.select("SCL")
         valid = scl.neq(0).And(scl.neq(1)).And(scl.neq(3)).And(scl.neq(7)).And(
             scl.neq(8)).And(scl.neq(9)).And(scl.neq(10)).And(scl.neq(11))
-        return image.updateMask(valid).select(["B4", "B8", "B11"]).multiply(0.0001).copyProperties(image, image.propertyNames())
+        return image.updateMask(valid).select(["B4", "B8", "B11", "B12"]).multiply(0.0001).copyProperties(image, image.propertyNames())
     return mask
 
 
@@ -259,18 +259,22 @@ def _annual_composite(ee: Any, geometry: Any, year: int) -> tuple[Any, dict[str,
     sr_count, toa_count = int(sr_collection.size().getInfo()), int(toa_collection.size().getInfo())
     if toa_count == 0:
         raise ValueError(f"No Sentinel-2 TOA scenes for annual composite {year}.")
-    sr = sr_collection.map(_scl_mask_function(ee)).median().select(["B4", "B8", "B11"]).rename(["b4", "b8", "b11"]) if sr_count else ee.Image.constant([0, 0, 0]).rename(["b4", "b8", "b11"]).updateMask(ee.Image.constant(0))
+    sr_all = sr_collection.map(_scl_mask_function(ee)).median() if sr_count else ee.Image.constant([0, 0, 0, 0]).rename(["B4", "B8", "B11", "B12"]).updateMask(ee.Image.constant(0))
+    sr = sr_all.select(["B4", "B8", "B11"]).rename(["b4", "b8", "b11"])
+    sr_b12 = sr_all.select("B12").rename("b12")
     def mask_toa(image: Any) -> Any:
         qa = image.select("QA60")
         clear = qa.bitwiseAnd(1 << 10).eq(0).And(qa.bitwiseAnd(1 << 11).eq(0))
-        return image.updateMask(clear).select(["B4", "B8", "B11"]).multiply(0.0001).rename(["b4", "b8", "b11"])
-    toa = toa_collection.map(mask_toa).median()
+        return image.updateMask(clear).select(["B4", "B8", "B11", "B12"]).multiply(0.0001).rename(["b4", "b8", "b11", "b12"])
+    toa_all = toa_collection.map(mask_toa).median()
+    toa = toa_all.select(["b4", "b8", "b11"])
+    toa_b12 = toa_all.select("b12")
     sr_valid = sr.select("b8").mask()
     toa_valid = toa.select("b8").mask()
     fallback = sr_valid.Not().And(toa_valid).rename("toa_fallback").toFloat()
     # NASADEM is a static ancillary predictor shared by every temporal pair.
     elevation = ee.Image("NASA/NASADEM_HGT/001").select("elevation").rename("elevation_m")
-    composite = sr.unmask(toa).addBands(elevation).addBands(fallback).clip(geometry).toFloat()
+    composite = sr.unmask(toa).addBands(elevation).addBands(fallback).addBands(sr_b12.unmask(toa_b12)).clip(geometry).toFloat()
     counts = ee.Image.cat([
         sr_valid.rename("sr_valid"),
         toa_valid.And(sr_valid.Not()).rename("toa_fallback_valid"),
@@ -530,7 +534,7 @@ def build_gee_bundle(directory: Path, settings: PipelineSettings | None = None, 
     # Annual series are separate sidecars so the downstream eight-band artifact
     # contract stays byte-for-byte compatible in band count and descriptions.
     annual_coverage: dict[str, Any] = {"years": {}}
-    annual_descriptions = ("b4", "b8", "b11", "elevation_m", "toa_fallback")
+    annual_descriptions = ("b4", "b8", "b11", "elevation_m", "toa_fallback", "b12")
     for year in range(TEMPORAL_START_YEAR, TEMPORAL_END_YEAR + 1):
         annual_image, coverage = _annual_composite(ee, analytical, year)
         # Keep tile caches isolated by year but place each completed raster at

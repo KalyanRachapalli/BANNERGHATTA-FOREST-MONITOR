@@ -28,7 +28,18 @@ The main 0–100 layer is an empirical percentile rank from the model scores, no
 
 The app supports stratified reviewer sampling, point review with annual image chips, completed-label upload, and area-adjusted accuracy/area reports with uncertainty intervals. Until labels and the matching design sidecar produce a report, the app states “Change map not independently validated.” No independent reviewer labels are currently included.
 
-Cause fields are intentionally low-confidence. They currently combine spectral screening, persistence, and rainfall context. FIRMS fire detections, B12/dNBR quarry evidence, and independent causal review are not connected; the output cannot distinguish fire, drought, clearing, construction, and quarrying reliably.
+Cause fields are rule-based candidate notes, not calibrated attribution. `probable_cause`, `cause_confidence`, and `cause_evidence` remain on each polygon. The rules run in this order:
+
+1. **Fire-related vegetation disturbance** when at least one FIRMS detection falls inside a vegetation patch in either 91-day query window around the selected past/present composite dates and dNBR (past NBR minus present NBR) is at least 0.10. Confidence is `rule-based: medium`.
+2. **Quarry** for built-up candidates with area at least 5 ha and compactness below 0.30, where compactness is `4π × area / perimeter²`.
+3. **Construction or built-up expansion** for built-up candidates with compactness at least 0.30.
+4. **Seasonal or drought stress** for vegetation candidates when CHIRPS rainfall difference is at most −20%, persistence is below 0.50, and no queried FIRMS detection intersects the patch.
+5. **Persistent clearing** for vegetation candidates with persistence at least 0.50.
+6. **Undetermined change** for all remaining patches.
+
+Confidence is `rule-based: low` for rules 2–6. It is an ordering label only and has not been calibrated against reviewed causes. `cause_evidence` is a list recording persistence fraction, patch area and compactness, dNBR availability/value, FIRMS status/hits, and CHIRPS anomaly. When `FIRMS_MAP_KEY` is absent or requests fail, fire evidence is **unavailable**, never “no fire”; an empty query result only means no returned detection in those windows. The cached NASA area API requests use VIIRS SNPP standard processing and MODIS standard processing over ±45 days around each selected composite date. This can miss fires outside those windows, cloud-obscured/small events, other sensor products, and non-fire thermal anomalies.
+
+Annual GEE composites carry B12 as an optional trailing band, preserving the existing positions of the five temporal-model bands. When both selected annual years have B12, `cause_evidence/cause_evidence.tif` contains past B12, present B12, and dNBR; a schema sidecar records version 1.0. Missing B12 leaves the run usable and records the dNBR sidecar as unavailable. The core `aoi_stack.tif` remains eight bands. dNBR is a broad spectral cue and does not prove fire; construction and quarry rules use patch shape/size heuristics only. Dry-season phenology, mixed pixels, rainfall-window mismatch, FIRMS detection limits, and the lack of independent causal labels can all produce incorrect notes. Reviewers must check dated imagery or field evidence before assigning a cause.
 
 ## Saved model and reproducibility
 

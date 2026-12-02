@@ -416,10 +416,13 @@ def _cause_display_rows(loss_frame: gpd.GeoDataFrame, built_frame: gpd.GeoDataFr
     rows = []
     for label, frame in (("Vegetation disturbance", loss_frame), ("Built-up / quarry candidate", built_frame)):
         for _, feature in frame.iterrows():
+            evidence = feature.get("cause_evidence", "No evidence recorded")
+            if isinstance(evidence, (list, tuple, np.ndarray)):
+                evidence = "; ".join(str(item) for item in evidence)
             rows.append({"Change candidate": label, "Area (ha)": float(feature.get("area_ha", 0.0)),
                          "Probable cause": str(feature.get("probable_cause", "Unclassified")),
                          "Cause confidence": str(feature.get("cause_confidence", "Unavailable")),
-                         "Evidence": str(feature.get("cause_evidence", "No evidence recorded"))})
+                         "Evidence": str(evidence)})
     return rows
 
 
@@ -840,7 +843,7 @@ def main() -> None:
         if cause_rows:
             st.markdown("#### Candidate cause notes")
             st.dataframe(pd.DataFrame(cause_rows), hide_index=True, use_container_width=True)
-            st.caption("Cause labels use NDVI/NDBI thresholds only. Fire, drought, construction, and quarrying need independent evidence to distinguish.")
+            st.caption("Cause notes are rule-based and uncalibrated. FIRMS unavailability means fire absence is unknown; dNBR/B12 may also be unavailable. Review imagery or field evidence before assigning a cause.")
         st.download_button("Download change summary CSV", _change_summary_csv(screening, run_config), "change_summary.csv", "text/csv")
         for label, filename in (("Vegetation change GeoJSON", "vegetation_loss.geojson"), ("Built-up change GeoJSON", "new_built_up.geojson")):
             path = screening_directory / filename

@@ -62,7 +62,7 @@ def run_pipeline(settings: RunSettings) -> RunArtifacts:
     model_output = output / "model"
     screening, vectors, hansen = run_screen_stage(
         bundle, output / "screening", settings.dndvi, settings.dndbi,
-        settings.robust_mad, past, current,
+        settings.robust_mad, past, current, mode=settings.mode,
     )
     model = run_model_stage(bundle, screening, model_output, settings.samples,
                             settings.transition_years, settings.include_osm_roads,
