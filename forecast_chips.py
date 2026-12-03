@@ -185,7 +185,11 @@ class AnnualChipDataset:
         cover = source.read(10)
         known = np.isin(cover, np.arange(9))
         built = known & (cover == BUILT)
-        distance = (distance_transform_edt(~built) * abs(source.transform.a)).astype(np.float32)
+        if built.any():
+            distance = (distance_transform_edt(~built) * abs(source.transform.a)).astype(np.float32)
+            distance = np.minimum(distance, 20_000)
+        else:
+            distance = np.full(cover.shape, 20_000, dtype=np.float32)
         distance[~known] = 20_000
         self._distance[year] = distance
         while len(self._distance) > self.cache_years:

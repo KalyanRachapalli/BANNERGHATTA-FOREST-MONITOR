@@ -53,7 +53,7 @@ def augment_chip(image: np.ndarray, rng: np.random.Generator | None = None) -> n
     scalar image bands. Excluding them only for augmented copies avoids a false
     directional signal while retaining them in unaugmented evaluation chips.
     """
-    rng = rng or np.random.default_rng(SEED)
+    rng = rng or np.random.default_rng(np.random.randint(0, 2**32, dtype=np.uint32))
     result = np.array(image, copy=True)
     if rng.random() < .5:
         result = result[..., ::-1]
@@ -256,12 +256,14 @@ def train_model(model, train_loader, validation_loader, output: Path, *, epochs:
             optimizer.step()
             train_loss += float(loss.detach())
             train_batches += 1
-        if not train_batches:
+        if time.perf_counter() - started >= budget_seconds or not train_batches:
             break
         model.eval()
         validation_loss, validation_batches = 0., 0
         with torch.no_grad():
             for batch in validation_loader:
+                if time.perf_counter() - started >= budget_seconds:
+                    break
                 image = batch["image"].to(device)
                 horizon = batch["horizon_years"].to(device)
                 tabular = batch.get("tabular")
@@ -278,6 +280,10 @@ def train_model(model, train_loader, validation_loader, output: Path, *, epochs:
                                                                           pos_weight=weight)
                 validation_loss += float(loss)
                 validation_batches += 1
+        if time.perf_counter() - started >= budget_seconds:
+            break
+        if not validation_batches:
+            raise ValueError("spatial validation loader produced no batches")
         score = validation_loss / max(validation_batches, 1)
         history.append({"epoch": epoch + 1, "train_loss": train_loss / train_batches,
                         "validation_loss": score, "seconds": time.perf_counter() - started})
