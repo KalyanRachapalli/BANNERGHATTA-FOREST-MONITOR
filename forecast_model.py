@@ -34,27 +34,44 @@ class Samples:
         return Samples(self.x[mask], self.y[mask], self.xy[mask], self.horizon[mask])
 
 
-def model_metrics(y, p, *, curves=False):
-    """Use observed standing-forest pixels, each representing one equal area."""
+def model_metrics(y, p, *, curves=False, weights=None):
+    """Score equal-area pixels or a sample with inverse-inclusion weights."""
     y, p = np.asarray(y), np.asarray(p)
     n = len(y)
     if n == 0:
         return {"status": "no_observed_pixels", "pixels": 0, "positives": 0}
-    positives = int(y.sum())
     order = np.argsort(-p, kind="stable")
-    counts = np.cumsum(y[order], dtype="int64")
-    base = positives / n
-    result = {"status": "ok" if 0 < positives < n else "one_class", "pixels": n, "positives": positives,
-              "area_ha": n * .01, "event_rate": base, "pr_auc": float(average_precision_score(y, p)) if positives else None,
-              "roc_auc": float(roc_auc_score(y, p)) if 0 < positives < n else None,
-              "brier_score": float(brier_score_loss(y, p)),
-              "top_area": {}}
+    ordered_weights = None if weights is None else weights[order]
+    if ordered_weights is None:
+        pixels = n
+        positives = int(y.sum())
+        counts = np.cumsum(y[order], dtype="int64")
+    else:
+        pixels = int(round(weights.sum()))
+        positives = int(round(np.dot(weights, y)))
+        counts = np.cumsum(y[order] * ordered_weights)
+        coverage = np.cumsum(ordered_weights)
+        coverage[-1] = pixels  # Exact population count, without cumsum roundoff.
+    base = positives / pixels
+    result = {"status": "ok" if 0 < positives < pixels else "one_class", "pixels": pixels, "positives": positives,
+              "area_ha": pixels * .01, "event_rate": base,
+              "pr_auc": float(average_precision_score(y, p, sample_weight=weights)) if positives else None,
+              "roc_auc": float(roc_auc_score(y, p, sample_weight=weights)) if 0 < positives < pixels else None,
+              "brier_score": float(brier_score_loss(y, p, sample_weight=weights)), "top_area": {}}
+    if weights is not None:
+        result["evaluated_samples"] = n
 
     def at_fraction(fraction):
-        k = min(n, max(1, int(np.ceil(fraction * n))))
-        precision = float(counts[k - 1] / k)
+        k = min(pixels, max(1, int(np.ceil(fraction * pixels))))
+        if ordered_weights is None:
+            events = counts[k - 1]
+        else:
+            # Use the fractional area of the boundary sample's represented pixels.
+            index = int(np.searchsorted(coverage, k))
+            events = counts[index] - (coverage[index] - k) * y[order[index]]
+        precision = float(events / k)
         return {"fraction": fraction, "selected_pixels": k, "precision": precision,
-                "capture": float(counts[k - 1] / positives) if positives else None,
+                "capture": float(events / positives) if positives else None,
                 "lift": precision / base if base else None}
 
     for fraction in TOP_FRACTIONS:
@@ -62,12 +79,34 @@ def model_metrics(y, p, *, curves=False):
     if curves:
         result["gain_lift"] = [at_fraction(float(f)) for f in np.arange(1, 21) / 20]
         bins = np.minimum((p * 10).astype(int), 9)
-        result["reliability"] = [
-            {"bin": index, "pixels": int((bins == index).sum()), "mean_probability": float(p[bins == index].mean()),
-             "observed_fraction": float(y[bins == index].mean())}
-            for index in range(10) if (bins == index).any()
-        ]
+        rows = []
+        for index in range(10):
+            mask = bins == index
+            if not mask.any():
+                continue
+            w = None if weights is None else weights[mask]
+            rows.append({"bin": index, "pixels": int(mask.sum()) if w is None else int(round(w.sum())),
+                         "mean_probability": float(np.average(p[mask], weights=w)),
+                         "observed_fraction": float(np.average(y[mask], weights=w))})
+        result["reliability"] = rows
     return result
+
+
+def evaluation_sample(y, fallback, fraction, seed):
+    """Keep all events and sample negatives separately by reflectance source."""
+    if fraction == 1:
+        return slice(None), None
+    rng = np.random.default_rng(seed)
+    weights = np.zeros(len(y))
+    weights[y == 1] = 1
+    for flag in (False, True):
+        negatives = np.flatnonzero((y == 0) & (fallback == flag))
+        if len(negatives):
+            count = int(np.ceil(len(negatives) * fraction))
+            chosen = rng.choice(negatives, count, replace=False)
+            weights[chosen] = len(negatives) / count
+    selected = weights > 0
+    return selected, weights[selected]
 
 
 def block_ids(xy, size):

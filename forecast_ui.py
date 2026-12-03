@@ -136,6 +136,8 @@ def _accuracy_tab(report):
     execution = report.get("execution", {})
     if execution.get("fast"):
         st.caption("Development run with reduced sample and tree counts.")
+    if execution.get("eval_negative_fraction", 1) < 1:
+        st.caption("Metrics estimate full area using a weighted sample of negative pixels.")
     pooled = report["pooled"][MAIN]
     a, b, c = st.columns(3)
     a.metric("Top-10% Area Capture Rate", _metric(pooled.get("top_area", {}).get("10", {}).get("capture"), ".1%"))

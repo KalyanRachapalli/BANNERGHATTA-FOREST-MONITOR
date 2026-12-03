@@ -48,6 +48,7 @@ from forecast_model import (
     Samples,
     block_sensitivity,
     calibrate,
+    evaluation_sample,
     fit_benchmarks,
     forest,
     model_metrics,
@@ -107,37 +108,45 @@ def _train_samples(root, profile, inside, geometry, roads, sample_target, spacin
 
 
 @timed("evaluate")
-def _evaluate(root, profile, inside, geometry, roads, models, calibration, dates):
+def _evaluate(root, profile, inside, geometry, roads, models, calibration, dates, *, negative_fraction=1.):
     cohorts, summary, details = [], [], {"gain_lift": [], "reliability": [], "toa_fallback": []}
-    pooled = {name: ([], []) for name in models}
+    pooled = {name: [] for name in models}
+    pooled_truth, pooled_weights = [], []
     for anchor, end in TEST:
         label = f"{anchor}->{end}"
         x, _, pixels, toa, dates[str(anchor)] = anchor_predictors(root, anchor, profile, inside, geometry, roads.get(anchor))
         observed, labels, endpoint_toa = labeled_outcomes(root, end, pixels)
-        x = x[observed]
-        x[:, FEATURES.index("horizon_years")] = 3
         y = labels[observed]
         fallback = (toa | endpoint_toa)[observed]
         record = {"cohort": label, "standing_forest_pixels": len(labels), "observed_endpoint_pixels": len(y), "models": {}}
+        selected, weights = evaluation_sample(y, fallback, negative_fraction, SEED + anchor)
+        x = x[np.flatnonzero(observed)[selected]]
+        x[:, FEATURES.index("horizon_years")] = 3
+        y, fallback = y[selected], fallback[selected]
+        pooled_truth.append(y)
+        if weights is not None:
+            pooled_weights.append(weights)
         for name, (model, columns) in models.items():
             probabilities, _ = predict(model, x, columns)
             if name in calibration:
                 probabilities = calibration[name].apply(probabilities)
-            pooled[name][0].append(y)
-            pooled[name][1].append(probabilities.astype("float32"))
-            metrics = model_metrics(y, probabilities, curves=name in calibration)
+            pooled[name].append(probabilities.astype("float32"))
+            metrics = model_metrics(y, probabilities, curves=name in calibration, weights=weights)
             record["models"][name] = metrics
             summary.append(_metrics_row(label, name, metrics, name in calibration))
             for curve in ("gain_lift", "reliability"):
                 details[curve].extend({"cohort": label, "model": name, **row} for row in metrics.get(curve, []))
             if name == MAIN:
                 for flag, stratum in ((False, "sr_only"), (True, "any_toa_in_predictors_or_endpoint")):
-                    metrics = model_metrics(y[fallback == flag], probabilities[fallback == flag])
+                    mask = fallback == flag
+                    metrics = model_metrics(y[mask], probabilities[mask], weights=None if weights is None else weights[mask])
                     details["toa_fallback"].append({"stratum": stratum, **_metrics_row(label, name, metrics, True)})
         cohorts.append(record)
     pooled_scores = {}
-    for name, (truth, scores) in pooled.items():
-        metrics = model_metrics(np.concatenate(truth), np.concatenate(scores), curves=name in calibration)
+    truth = np.concatenate(pooled_truth)
+    weights = np.concatenate(pooled_weights) if pooled_weights else None
+    for name, scores in pooled.items():
+        metrics = model_metrics(truth, np.concatenate(scores), curves=name in calibration, weights=weights)
         pooled_scores[name] = metrics
         summary.append(_metrics_row("pooled_pixel_periods", name, metrics, name in calibration))
         for curve in ("gain_lift", "reliability"):
@@ -150,6 +159,8 @@ def _metrics_row(cohort, model, metrics, calibrated):
     row = {"cohort": cohort, "model": model, "calibrated": calibrated}
     row.update({key: metrics.get(key) for key in ("status", "pixels", "positives", "area_ha", "event_rate",
                                                   "pr_auc", "roc_auc", "brier_score")})
+    if "evaluated_samples" in metrics:
+        row["evaluated_samples"] = metrics["evaluated_samples"]
     for k, values in metrics.get("top_area", {}).items():
         for name in ("precision", "capture", "lift"):
             row[f"{name}_top_{k}"] = values[name]
@@ -209,10 +220,12 @@ def _write_raster(path, profile, bands, descriptions, provenance, cache_key):
 
 def run_forecast(inputs: Path, output: Path, *, sample_target=5000, spacing=30., road_history=None,
                  patrol_roads=None, n_jobs=-1, select_trees=None, select_fraction=1., fast=False,
-                 skip_benchmarks=False, skip_block_sensitivity=False):
+                 skip_benchmarks=False, skip_block_sensitivity=False, eval_negative_fraction=1.):
     """Read local forecast inputs and write a completion manifest last."""
     if not 2 <= sample_target <= 20_000 or not np.isfinite(spacing) or spacing < 10:
         raise ValueError("Use 2–20,000 samples per cohort and a minimum spacing of at least 10 m.")
+    if not 0 < eval_negative_fraction <= 1:
+        raise ValueError("--eval-negative-fraction must be in (0, 1].")
     if select_trees is not None and select_trees < 1:
         raise ValueError("--select-trees must be positive.")
     if not 0 < select_fraction <= 1:
@@ -229,7 +242,7 @@ def run_forecast(inputs: Path, output: Path, *, sample_target=5000, spacing=30.,
     skip_benchmarks = skip_benchmarks or fast
     skip_block_sensitivity = skip_block_sensitivity or fast
     execution = {"n_jobs": workers, "fast": fast, "select_trees": select_trees, "select_fraction": select_fraction,
-                 "benchmarks": "skipped" if skip_benchmarks else "completed",
+                 "eval_negative_fraction": eval_negative_fraction, "benchmarks": "skipped" if skip_benchmarks else "completed",
                  "block_sensitivity": "skipped" if skip_block_sensitivity else "completed"}
     LOGGER.info("Random Forest workers: %s", workers)
     if (output / MANIFEST).exists():
@@ -274,7 +287,8 @@ def run_forecast(inputs: Path, output: Path, *, sample_target=5000, spacing=30.,
         with measure("block_sensitivity"):
             sensitivity = ([{"block_m": size, "status": "skipped"} for size in (1000, 2000, 5000)]
                            if skip_block_sensitivity else block_sensitivity(training, params, n_jobs=workers))
-        cohorts, pooled, summary, details = _evaluate(inputs, profile, inside, geometry, roads, models, calibrators, dates)
+        cohorts, pooled, summary, details = _evaluate(inputs, profile, inside, geometry, roads, models, calibrators, dates,
+                                                       negative_fraction=eval_negative_fraction)
         with measure("forecast_inference"):
             x, _, pixels, _, dates["2026"] = anchor_predictors(inputs, 2026, profile, inside, geometry, roads.get(2026))
             if not len(x):
@@ -312,7 +326,9 @@ def run_forecast(inputs: Path, output: Path, *, sample_target=5000, spacing=30.,
     write_json(model_dir / "forecast_model_metadata.json", config)
     report = {**config, "execution": execution, "calibration": {key: asdict(value) for key, value in calibrators.items()},
               "target": "Dynamic World standing trees at anchor to observed built class at endpoint",
-              "metrics_scope": "Full observed endpoint area per cohort. Pooled values count pixel-periods, including repeated places.",
+              "metrics_scope": ("Full observed endpoint area per cohort." if eval_negative_fraction == 1 else
+                                "Area metrics estimated using stratified inverse-probability weights.")
+                               + " Pooled values count pixel-periods, including repeated places.",
               "training_cohorts": counts, "feature_periods": dates, "variogram": variogram,
               "spatial_cv": {MAIN: cv, THREE: three_cv}, "cohorts": cohorts,
               "pooled": pooled, "block_size_sensitivity": sensitivity, **details,
@@ -384,6 +400,8 @@ def main():
     parser.add_argument("--fast", action="store_true", help="Development preset with fewer samples and trees, and optional stages skipped.")
     parser.add_argument("--skip-benchmarks", action="store_true", help="Fit only the primary forecast models.")
     parser.add_argument("--skip-block-sensitivity", action="store_true", help="Skip the 1/2/5 km sensitivity fits.")
+    parser.add_argument("--eval-negative-fraction", type=float, default=1.,
+                        help="Fraction of held-out negatives scored per reflectance stratum; metrics are weighted.")
     args = parser.parse_args()
     logging.basicConfig(level=logging.INFO, format="%(levelname)s %(message)s")
     if args.output.exists() and any(args.output.iterdir()):
@@ -411,7 +429,8 @@ def main():
                                             road_history=roads, patrol_roads=args.patrol_roads, n_jobs=args.n_jobs,
                                             select_trees=args.select_trees, select_fraction=args.select_fraction,
                                             fast=args.fast, skip_benchmarks=args.skip_benchmarks,
-                                            skip_block_sensitivity=args.skip_block_sensitivity)
+                                            skip_block_sensitivity=args.skip_block_sensitivity,
+                                            eval_negative_fraction=args.eval_negative_fraction)
     except (EarthEngineSetupError, OSError, ValueError) as exc:
         parser.error(str(exc))
     finally:
