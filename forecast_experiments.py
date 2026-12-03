@@ -2,6 +2,10 @@
 from time import perf_counter
 
 import numpy as np
+from scipy.special import expit, logit
+from sklearn.isotonic import IsotonicRegression
+from sklearn.linear_model import LogisticRegression
+from sklearn.metrics import brier_score_loss
 
 from forecast_model import (
     CANDIDATES,
@@ -119,3 +123,46 @@ def tune_hgb(data, block_size):
         candidates.append({**best, "checkpoints": checkpoints})
     winner = max(candidates, key=lambda row: row["objective"])
     return {**winner, "candidates": candidates, "default_spatial_cv": default, "seconds": perf_counter() - started}
+
+
+def calibration_cv(data, oof, block_size, area_rate):
+    """Compare calibration of TRAIN OOF predictions with separate spatial folds."""
+    started = perf_counter()
+    covered, raw = oof
+    source = data.subset(covered)
+    horizon = source.horizon == 3
+    source = source.subset(horizon)
+    raw = raw[horizon]
+    clipped = logit(np.clip(raw, 1e-6, 1 - 1e-6))
+    predictors = np.column_stack((clipped, (source.anchor.astype("float64") - 2016) / 5))
+    folds = buffered_folds(source, block_size)
+    rows = {name: [] for name in ("platt", "isotonic", "platt_with_year")}
+    for train, valid in folds:
+        y_train, y_valid = source.y[train], source.y[valid]
+        shift = logit(area_rate) - logit(y_train.mean())
+        shifted_scores = {}
+        for name, columns in (("platt", [0]), ("platt_with_year", [0, 1])):
+            model = LogisticRegression().fit(predictors[train][:, columns], y_train)
+            log_odds = model.decision_function(predictors[valid][:, columns])
+            shifted_scores[name] = expit(log_odds + shift)
+        iso = IsotonicRegression(out_of_bounds="clip").fit(raw[train], y_train)
+        shifted_scores["isotonic"] = expit(logit(np.clip(iso.predict(raw[valid]), 1e-6, 1 - 1e-6)) + shift)
+        rate = y_valid.mean()
+        weights = np.where(y_valid == 1, area_rate / rate, (1 - area_rate) / (1 - rate))
+        for name, p in shifted_scores.items():
+            rank = model_metrics(y_valid, p)
+            bins = np.minimum((p * 10).astype(int), 9)
+            reliability = []
+            for index in np.unique(bins):
+                mask = bins == index
+                reliability.append({"bin": int(index), "weight": float(weights[mask].sum()),
+                                    "mean_probability": float(np.average(p[mask], weights=weights[mask])),
+                                    "event_rate": float(np.average(y_valid[mask], weights=weights[mask]))})
+            rows[name].append({"pr_auc": rank["pr_auc"], "top_10_capture": rank["top_area"]["10"]["capture"],
+                               "brier": float(brier_score_loss(y_valid, p, sample_weight=weights)),
+                               "reliability": reliability})
+    if not folds:
+        return {"status": "insufficient_calibration_folds", "seconds": perf_counter() - started}
+    return {"status": "ok", "seconds": perf_counter() - started,
+            "methods": {name: {**objective_summary(values), "brier_mean": float(np.mean([v["brier"] for v in values])),
+                               "brier_std": float(np.std([v["brier"] for v in values]))} for name, values in rows.items()}}
