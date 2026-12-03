@@ -327,11 +327,15 @@ def bootstrap_intervals(y, p, groups, iterations=200):
     indices = [np.flatnonzero(groups == group) for group in np.unique(groups)]
     if len(indices) < 2 or np.unique(y).size != 2:
         return None
+    block_sizes = np.array([len(index) for index in indices])
+    block_events = np.array([int(y[index].sum()) for index in indices])
+    draws = rng.integers(len(indices), size=(iterations, len(indices)))
+    positives = block_events[draws].sum(axis=1)
+    totals = block_sizes[draws].sum(axis=1)
     estimates = []
-    for _ in range(iterations):
-        picks = np.concatenate([indices[i] for i in rng.integers(len(indices), size=len(indices))])
-        if np.unique(y[picks]).size != 2:
-            continue
+    for draw in draws[(positives > 0) & (positives < totals)]:
+        # Preserve the original resample order for exact top-area tie handling.
+        picks = np.concatenate([indices[i] for i in draw])
         scored = model_metrics(y[picks], p[picks])
         estimates.append([scored["pr_auc"], scored["roc_auc"], scored["top_area"]["10"]["capture"]])
     if not estimates:
@@ -340,14 +344,17 @@ def bootstrap_intervals(y, p, groups, iterations=200):
     return {"replicates": len(estimates), **dict(zip(("pr_auc", "roc_auc", "top_10_capture"), intervals.tolist(), strict=True))}
 
 
-def block_sensitivity(data, params, *, n_jobs=2):
+def block_sensitivity(data, params, *, n_jobs=2, selection_block=None, selection_oof=None):
     rows = []
     for size in (1000, 2000, 5000):
         folds = buffered_folds(data, size)
         if not folds:
             rows.append({"block_m": size, "status": "insufficient_buffered_blocks"})
             continue
-        keep, p, _ = crossfit(forest(params, n_jobs=n_jobs), data, folds)
+        if size == selection_block and selection_oof is not None:
+            keep, p = selection_oof
+        else:
+            keep, p, _ = crossfit(forest(params, n_jobs=n_jobs), data, folds)
         y = data.y[keep]
         rows.append({"block_m": size, "status": "ok", "folds": len(folds), "metrics": model_metrics(y, p),
                      "cluster_bootstrap_ci95": bootstrap_intervals(y, p, block_ids(data.xy[keep], size))})

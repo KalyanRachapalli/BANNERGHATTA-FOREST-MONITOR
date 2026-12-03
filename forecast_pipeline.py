@@ -364,7 +364,8 @@ def run_forecast(inputs: Path, output: Path, *, sample_target=5000, spacing=30.,
                 models[ENSEMBLE] = (blend, None)
         with measure("block_sensitivity"):
             sensitivity = ([{"block_m": size, "status": "skipped"} for size in (1000, 2000, 5000)]
-                           if skip_block_sensitivity else block_sensitivity(training, params, n_jobs=workers))
+                           if skip_block_sensitivity else block_sensitivity(training, params, n_jobs=workers,
+                                                                          selection_block=block_size, selection_oof=main_oof))
         cohorts, pooled, summary, details = _evaluate(inputs, profile, inside, geometry, roads, models, calibrators, dates,
                                                        negative_fraction=eval_negative_fraction, extra_features=extra_features)
 
