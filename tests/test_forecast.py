@@ -207,3 +207,20 @@ def test_persistence_and_probability_labels_respect_follow_up_cutoff(tmp_path):
     assert valid.all() and labels.tolist() == [1, 0, 1, 0]
     assert diagnostic["persistence_follow_up"] == "endpoint_only"
     assert diagnostic["probability_changed"] == 1
+
+def test_negative_ratio_and_oof_odds_adjustment():
+    from scipy.special import logit
+
+    from forecast_model import Samples, calibrate
+
+    xy = np.column_stack((np.arange(48) * 30., np.zeros(48)))
+    truth = (np.arange(48) % 4 == 0).astype(int)
+    sample = thin_sample(truth, xy, 32, 30, 42, neg_ratio=3)
+    y = truth[sample]
+    assert len(y) == 32 and y.sum() == 8
+    data = Samples(xy[sample], y, xy[sample], np.full(len(y), 3))
+    calibration = calibrate(data, 500, {}, .04,
+                            oof=(np.ones(len(y), dtype=bool), np.full(len(y), .25)))
+    assert calibration.sampled_prevalence == .25
+    assert calibration.offset == pytest.approx(logit(.04) - logit(.25))
+    np.testing.assert_allclose(calibration.apply(np.array([.25])), [.04], atol=2e-4)

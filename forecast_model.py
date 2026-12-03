@@ -47,8 +47,8 @@ def model_metrics(y, p, *, curves=False, weights=None):
         positives = int(y.sum())
         counts = np.cumsum(y[order], dtype="int64")
     else:
-        pixels = int(round(weights.sum()))
-        positives = int(round(np.dot(weights, y)))
+        pixels = round(float(weights.sum()))
+        positives = round(float(np.dot(weights, y)))
         counts = np.cumsum(y[order] * ordered_weights)
         coverage = np.cumsum(ordered_weights)
         coverage[-1] = pixels  # Exact population count, without cumsum roundoff.
@@ -85,7 +85,7 @@ def model_metrics(y, p, *, curves=False, weights=None):
             if not mask.any():
                 continue
             w = None if weights is None else weights[mask]
-            rows.append({"bin": index, "pixels": int(mask.sum()) if w is None else int(round(w.sum())),
+            rows.append({"bin": index, "pixels": int(mask.sum()) if w is None else round(float(w.sum())),
                          "mean_probability": float(np.average(p[mask], weights=w)),
                          "observed_fraction": float(np.average(y[mask], weights=w))})
         result["reliability"] = rows
@@ -253,6 +253,7 @@ def calibrate(data, block_size, params, area_prevalence, *, n_jobs=2, oof=None):
     if np.unique(labels).size != 2 or not 0 < area_prevalence < 1:
         raise ValueError("Three-year spatial OOF predictions need both classes for calibration.")
     platt = LogisticRegression().fit(logit(np.clip(raw, 1e-6, 1 - 1e-6))[:, None], labels)
+    # Use prevalence among the actual three-year OOF rows, for any requested class ratio.
     sample_rate = float(labels.mean())
     return Calibration(float(platt.intercept_[0]), float(platt.coef_[0, 0]),
                        float(logit(area_prevalence) - logit(sample_rate)), area_prevalence,

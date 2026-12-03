@@ -78,7 +78,7 @@ def _write_csv(path, rows):
 
 @timed("train_samples")
 def _train_samples(root, profile, inside, geometry, roads, sample_target, spacing, *,
-                   persistence=False, built_prob_threshold=None, extra_features=False):
+                   persistence=False, built_prob_threshold=None, extra_features=False, neg_ratio=1):
     arrays, counts, dates = [], [], {}
     feature_options = {"extra_features": True} if extra_features else {}
     by_anchor = {}
@@ -96,14 +96,16 @@ def _train_samples(root, profile, inside, geometry, roads, sample_target, spacin
             horizon = end - anchor
             labelled = np.flatnonzero(eligible)
             y = endpoint_labels[eligible]
-            chosen = labelled[thin_sample(y, xy[eligible], sample_target, spacing, SEED + anchor * 10 + horizon)]
+            chosen = labelled[thin_sample(y, xy[eligible], sample_target, spacing, SEED + anchor * 10 + horizon,
+                                          neg_ratio=neg_ratio)]
+            sampled_positives = int(endpoint_labels[chosen].sum())
             if not len(chosen):
                 LOGGER.warning("Cohort %s to %s has no usable samples from both classes.", anchor, end)
             counts.append({"anchor": anchor, "endpoint": end, "horizon": horizon, "forest_pixels": len(x),
                            "observed": len(y), "positives": int(y.sum()), "sampled": len(chosen),
-                           "sampled_positives": len(chosen) // 2, "sampled_negatives": len(chosen) // 2,
+                           "sampled_positives": sampled_positives, "sampled_negatives": len(chosen) - sampled_positives,
                            "positive_fraction": float(y.mean()) if len(y) else None,
-                           "sampled_positive_fraction": .5 if len(chosen) else None, **label_counts})
+                           "sampled_positive_fraction": sampled_positives / len(chosen) if len(chosen) else None, **label_counts})
             # Share the per-anchor float32 matrix. Set the horizon only on selected rows.
             sample_x = x[chosen]
             sample_x[:, horizon_col] = horizon
@@ -230,8 +232,10 @@ def _write_raster(path, profile, bands, descriptions, provenance, cache_key):
 def run_forecast(inputs: Path, output: Path, *, sample_target=5000, spacing=30., road_history=None,
                  patrol_roads=None, n_jobs=-1, select_trees=None, select_fraction=1., fast=False,
                  skip_benchmarks=False, skip_block_sensitivity=False, eval_negative_fraction=1.,
-                 persistence=False, built_prob_threshold=None, extra_features=False):
+                 persistence=False, built_prob_threshold=None, extra_features=False, neg_ratio=1):
     """Read local forecast inputs and write a completion manifest last."""
+    if neg_ratio < 1 or neg_ratio >= sample_target:
+        raise ValueError("--neg-ratio must be positive and smaller than the sample target.")
     if not 2 <= sample_target <= 20_000 or not np.isfinite(spacing) or spacing < 10:
         raise ValueError("Use 2–20,000 samples per cohort and a minimum spacing of at least 10 m.")
     if built_prob_threshold is not None and not 0 < built_prob_threshold <= 1:
@@ -244,6 +248,8 @@ def run_forecast(inputs: Path, output: Path, *, sample_target=5000, spacing=30.,
         raise ValueError("--select-fraction must be in (0, 1].")
     if fast:
         sample_target = min(sample_target, 600)
+        if neg_ratio >= sample_target:
+            raise ValueError("--neg-ratio must be smaller than the fast sample target.")
         select_trees = min(select_trees, 100) if select_trees else 75
     if n_jobs != -1 and n_jobs < 1:
         raise ValueError("Use --n-jobs -1 for automatic selection, or a positive number.")
@@ -254,7 +260,7 @@ def run_forecast(inputs: Path, output: Path, *, sample_target=5000, spacing=30.,
     skip_benchmarks = skip_benchmarks or fast
     skip_block_sensitivity = skip_block_sensitivity or fast
     execution = {"n_jobs": workers, "fast": fast, "select_trees": select_trees, "select_fraction": select_fraction,
-                 "extra_features": extra_features, "persistent_labels": persistence, "built_prob_threshold": built_prob_threshold,
+                 "neg_ratio": neg_ratio, "extra_features": extra_features, "persistent_labels": persistence, "built_prob_threshold": built_prob_threshold,
                  "eval_negative_fraction": eval_negative_fraction, "benchmarks": "skipped" if skip_benchmarks else "completed",
                  "block_sensitivity": "skipped" if skip_block_sensitivity else "completed"}
     LOGGER.info("Random Forest workers: %s", workers)
@@ -275,7 +281,7 @@ def run_forecast(inputs: Path, output: Path, *, sample_target=5000, spacing=30.,
         names = (*FEATURES, *(("d_road",) if roads else ()), *(EXTRA_FEATURES if extra_features else ()))
     training, counts, dates = _train_samples(inputs, profile, inside, geometry, roads, sample_target, spacing,
                                             persistence=persistence, built_prob_threshold=built_prob_threshold,
-                                            extra_features=extra_features)
+                                            extra_features=extra_features, neg_ratio=neg_ratio)
     three = training.subset(training.horizon == 3)
     three_rows = [row for row in counts if row["horizon"] == 3]
     area_rate = sum(row["positives"] for row in three_rows) / max(1, sum(row["observed"] for row in three_rows))
@@ -421,6 +427,7 @@ def main():
     parser.add_argument("--persistent-labels", action="store_true", help="Require positive training outcomes to persist into the next eligible year when available.")
     parser.add_argument("--built-prob-threshold", type=float, help="Use the annual built_probability band to define training labels.")
     parser.add_argument("--extra-features", action="store_true", help="Add spatial neighborhoods, recent NDVI trends and the anchor reflectance source.")
+    parser.add_argument("--neg-ratio", type=int, default=1, help="Negatives per positive after spatial thinning (default 1).")
     args = parser.parse_args()
     logging.basicConfig(level=logging.INFO, format="%(levelname)s %(message)s")
     if args.output.exists() and any(args.output.iterdir()):
@@ -452,7 +459,7 @@ def main():
                                             skip_block_sensitivity=args.skip_block_sensitivity,
                                             eval_negative_fraction=args.eval_negative_fraction,
                                             persistence=args.persistent_labels, built_prob_threshold=args.built_prob_threshold,
-                                            extra_features=args.extra_features)
+                                            extra_features=args.extra_features, neg_ratio=args.neg_ratio)
     except (EarthEngineSetupError, OSError, ValueError) as exc:
         parser.error(str(exc))
     finally:

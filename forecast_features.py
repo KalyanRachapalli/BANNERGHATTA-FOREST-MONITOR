@@ -286,21 +286,22 @@ def labeled_outcomes(root, end, pixels, *, persistence=False, built_prob_thresho
     return eligible, labels.astype("uint8"), toa
 
 
-def thin_sample(y, xy, max_samples, min_distance, seed):
+def thin_sample(y, xy, max_samples, min_distance, seed, *, neg_ratio=1):
     """Select both classes with a shared minimum Euclidean distance."""
     rng = np.random.default_rng(seed)
     candidates = [rng.permutation(np.flatnonzero(y == label)) for label in (0, 1)]
-    count = min(max_samples // 2, *(len(c) for c in candidates))
+    count = min(max_samples // (1 + neg_ratio), len(candidates[0]) // neg_ratio, len(candidates[1]))
+    targets = (count * neg_ratio, count)
     if count == 0:
         return np.empty(0, dtype=int)
     chosen = [[], []]
     occupied = {}
     cells = np.floor(xy / min_distance).astype("int64")
     for i in range(max(map(len, candidates))):
-        if not any(i < len(group) and len(chosen[label]) < count for label, group in enumerate(candidates)):
+        if not any(i < len(group) and len(chosen[label]) < targets[label] for label, group in enumerate(candidates)):
             break
         for label, group in enumerate(candidates):
-            if len(chosen[label]) >= count or i >= len(group):
+            if len(chosen[label]) >= targets[label] or i >= len(group):
                 continue
             index = group[i]
             a, b = cells[index]
@@ -310,6 +311,6 @@ def thin_sample(y, xy, max_samples, min_distance, seed):
                 continue
             chosen[label].append(index)
             occupied.setdefault((a, b), []).append(index)
-    balanced = min(map(len, chosen))
-    return np.asarray(chosen[0][:balanced] + chosen[1][:balanced], dtype=int)
+    balanced = min(len(chosen[0]) // neg_ratio, len(chosen[1]))
+    return np.asarray(chosen[0][:balanced * neg_ratio] + chosen[1][:balanced], dtype=int)
 
