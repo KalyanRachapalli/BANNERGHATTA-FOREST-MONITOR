@@ -56,6 +56,7 @@ from forecast_model import (
     select_forest,
 )
 from gee_pipeline import EarthEngineSetupError
+from performance import StageRecorder, _active, measure, timed
 from run_metadata import _sha256
 
 LOGGER = logging.getLogger(__name__)
@@ -73,6 +74,7 @@ def _write_csv(path, rows):
         writer.writerows(rows)
 
 
+@timed("train_samples")
 def _train_samples(root, profile, inside, geometry, roads, sample_target, spacing):
     arrays, counts, dates = [], [], {}
     for anchor in sorted({anchor for anchor, _ in TRAIN}):
@@ -100,6 +102,7 @@ def _train_samples(root, profile, inside, geometry, roads, sample_target, spacin
     return Samples(*(np.concatenate([getattr(data, name) for data in arrays]) for name in ("x", "y", "xy", "horizon"))), counts, dates
 
 
+@timed("evaluate")
 def _evaluate(root, profile, inside, geometry, roads, models, calibration, dates):
     cohorts, summary, details = [], [], {"gain_lift": [], "reliability": [], "toa_fallback": []}
     pooled = {name: ([], []) for name in models}
@@ -149,6 +152,7 @@ def _metrics_row(cohort, model, metrics, calibrated):
     return row
 
 
+@timed("zone_writing")
 def _zones(profile, pixels, probability, percentile, uncertainty, geometry, roads_path, provenance):
     """Summarize actual high/medium forest pixels in 250 m patrol cells."""
     ro, co = pixels
@@ -187,6 +191,7 @@ def _zones(profile, pixels, probability, percentile, uncertainty, geometry, road
     return polygons
 
 
+@timed("raster_writing")
 def _write_raster(path, profile, bands, descriptions, provenance, cache_key):
     profile = dict(profile, count=len(bands), dtype="float32", nodata=NODATA, compress="deflate",
                    tiled=True, blockxsize=128, blockysize=128)
@@ -208,37 +213,45 @@ def run_forecast(inputs: Path, output: Path, *, sample_target=5000, spacing=30.,
     model_dir = output / "model"
     model_dir.mkdir(exist_ok=True)
     assert_forecast_cohorts(TRAIN, TEST, 2021)
-    source, profile, inside, geometry, official, health = validate_inputs(inputs)
-    provenance = source["provenance"]
-    roads = read_roads(road_history)
-    if patrol_roads is None and roads:
-        patrol_roads = roads[2026][1]
-    if patrol_roads is None and (inputs / "osm_roads.geojson").is_file():
-        patrol_roads = inputs / "osm_roads.geojson"
-    names = (*FEATURES, "d_road") if roads else FEATURES
+    with measure("validation"):
+        source, profile, inside, geometry, official, health = validate_inputs(inputs)
+        provenance = source["provenance"]
+        roads = read_roads(road_history)
+        if patrol_roads is None and roads:
+            patrol_roads = roads[2026][1]
+        if patrol_roads is None and (inputs / "osm_roads.geojson").is_file():
+            patrol_roads = inputs / "osm_roads.geojson"
+        names = (*FEATURES, "d_road") if roads else FEATURES
     training, counts, dates = _train_samples(inputs, profile, inside, geometry, roads, sample_target, spacing)
     three = training.subset(training.horizon == 3)
     three_rows = [row for row in counts if row["horizon"] == 3]
     area_rate = sum(row["positives"] for row in three_rows) / max(1, sum(row["observed"] for row in three_rows))
     block_size, variogram = residual_block_size(training)
     with threadpool_limits(limits=2):
-        params, cv = select_forest(training, block_size)
-        three_params, three_cv = select_forest(three, block_size)
-        calibrators = {MAIN: calibrate(training, block_size, params, area_rate),
-                       THREE: calibrate(three, block_size, three_params, area_rate)}
-        models = {MAIN: (forest(params).fit(training.x, training.y), None),
-                  THREE: (forest(three_params).fit(three.x, three.y), None)}
-        models.update(fit_benchmarks(training, names, params))
-        sensitivity = block_sensitivity(training, params)
+        with measure("select_forest"):
+            params, cv = select_forest(training, block_size)
+            three_params, three_cv = select_forest(three, block_size)
+        with measure("calibrate"):
+            calibrators = {MAIN: calibrate(training, block_size, params, area_rate),
+                           THREE: calibrate(three, block_size, three_params, area_rate)}
+        with measure("fit_primary"):
+            models = {MAIN: (forest(params).fit(training.x, training.y), None),
+                      THREE: (forest(three_params).fit(three.x, three.y), None)}
+        with measure("fit_benchmarks"):
+            models.update(fit_benchmarks(training, names, params))
+        with measure("block_sensitivity"):
+            sensitivity = block_sensitivity(training, params)
         cohorts, pooled, summary, details = _evaluate(inputs, profile, inside, geometry, roads, models, calibrators, dates)
-        x, _, pixels, _, dates["2026"] = anchor_predictors(inputs, 2026, profile, inside, geometry, roads.get(2026))
-        if not len(x):
-            raise ValueError("The 2026 composite contains no eligible standing forest.")
-        x[:, FEATURES.index("horizon_years")] = 3
-        primary = models[MAIN][0]
-        raw, spread = predict(primary, x, variance=True)
-        probability = calibrators[MAIN].apply(raw)
-    percentile = (rankdata(probability, method="average") - .5) / len(probability) * 100
+        with measure("forecast_inference"):
+            x, _, pixels, _, dates["2026"] = anchor_predictors(inputs, 2026, profile, inside, geometry, roads.get(2026))
+            if not len(x):
+                raise ValueError("The 2026 composite contains no eligible standing forest.")
+            x[:, FEATURES.index("horizon_years")] = 3
+            primary = models[MAIN][0]
+            raw, spread = predict(primary, x, variance=True)
+            probability = calibrators[MAIN].apply(raw)
+    with measure("forecast_inference"):
+        percentile = (rankdata(probability, method="average") - .5) / len(probability) * 100
 
     input_files = [inputs / "forecast_inputs.json", inputs / "aoi_boundaries.geojson",
                    *(annual_path(inputs, y) for y in YEARS)]
@@ -344,17 +357,24 @@ def main():
         parser.error("For precomputed mode the analysis boundary must be part of the bundle.")
     inputs = args.inputs or args.output / "inputs"
     roads = args.road_history
+    recorder = StageRecorder()
+    token = _active.set(recorder)
     try:
-        if args.mode == "live":
-            acquire_live_inputs(inputs, PipelineSettings(gee_project_id=os.environ.get("GEE_PROJECT_ID", ""),
-                                                         official_esz_path=args.official_esz))
-        elif args.mode == "synthetic":
-            generate_demo(inputs)
-            roads = roads or inputs / "demo_road_history.json"
-        report, manifest = run_forecast(inputs, args.output, sample_target=args.samples, spacing=args.spacing_m,
-                                        road_history=roads, patrol_roads=args.patrol_roads)
+        with measure("other"):
+            with measure("data_acquisition"):
+                if args.mode == "live":
+                    acquire_live_inputs(inputs, PipelineSettings(gee_project_id=os.environ.get("GEE_PROJECT_ID", ""),
+                                                                 official_esz_path=args.official_esz))
+                elif args.mode == "synthetic":
+                    generate_demo(inputs)
+                    roads = roads or inputs / "demo_road_history.json"
+            report, manifest = run_forecast(inputs, args.output, sample_target=args.samples, spacing=args.spacing_m,
+                                            road_history=roads, patrol_roads=args.patrol_roads)
     except (EarthEngineSetupError, OSError, ValueError) as exc:
         parser.error(str(exc))
+    finally:
+        _active.reset(token)
+    recorder.write(args.output)
     print(f"[{manifest['provenance']}] 2026–2029 forecast: {args.output.resolve()}")
     for row in report["cohorts"]:
         print(f"[{manifest['provenance']}] {row['cohort']} {json.dumps(_metrics_row(row['cohort'], MAIN, row['models'][MAIN], True))}")
