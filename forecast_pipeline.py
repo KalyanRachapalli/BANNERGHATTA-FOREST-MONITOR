@@ -60,6 +60,7 @@ from forecast_model import (
     hgb_classifier,
     model_metrics,
     predict,
+    predict_comparisons,
     residual_block_size,
     select_forest,
     shared_block_size,
@@ -148,8 +149,7 @@ def _evaluate(root, profile, inside, geometry, roads, models, calibration, dates
         pooled_truth.append(y)
         if weights is not None:
             pooled_weights.append(weights)
-        for name, (model, columns) in models.items():
-            probabilities, _ = predict(model, x, columns)
+        for name, probabilities in predict_comparisons(models, x).items():
             if name in calibration:
                 probabilities = calibration[name].apply(probabilities)
             pooled[name].append(probabilities.astype("float32"))

@@ -5,7 +5,6 @@ from dataclasses import dataclass
 
 import numpy as np
 from joblib import Parallel, delayed
-from threadpoolctl import threadpool_limits
 from scipy.spatial import cKDTree
 from scipy.special import expit, logit
 from sklearn.base import BaseEstimator, ClassifierMixin, clone
@@ -15,6 +14,7 @@ from sklearn.metrics import average_precision_score, brier_score_loss, roc_auc_s
 from sklearn.model_selection import GroupKFold
 from sklearn.pipeline import make_pipeline
 from sklearn.preprocessing import StandardScaler
+from threadpoolctl import threadpool_limits
 
 SEED = 42
 CANDIDATES = (
@@ -447,3 +447,20 @@ def predict(model, features, columns=None, *, batch=30_000, variance=False, mome
         np.subtract(squared, np.square(means[window]), out=squared)
         np.maximum(squared, 0, out=spreads[window])
     return means, spreads
+
+
+def predict_comparisons(models, features, *, batch=30_000):
+    """Score all models from each shared feature batch, slicing each schema once."""
+    scores = {name: np.empty(len(features), dtype="float64") for name in models}
+    specs = {name: None if columns is None else tuple(columns) for name, (_, columns) in models.items()}
+    grouped = {}
+    for name, (model, _) in models.items():
+        grouped.setdefault(specs[name], []).append((name, model))
+    for start in range(0, len(features), batch):
+        window = slice(start, start + batch)
+        block = features[window]
+        for columns, group in grouped.items():
+            matrix = block if columns is None else block[:, columns]
+            for name, model in group:
+                scores[name][window] = model.predict_proba(matrix)[:, 1]
+    return scores
