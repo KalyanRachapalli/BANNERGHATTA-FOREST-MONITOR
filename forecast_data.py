@@ -176,26 +176,42 @@ def validate_inputs(root: Path):
                 if not geom.is_valid or geom.is_empty:
                     raise ValueError("Invalid analysis boundary geometry.")
                 inside = geometry_mask([geom], out_shape=source.shape, transform=transform, invert=True)
-                if not inside.any():
+                area_pixels = int(inside.sum())
+                if area_pixels == 0:
                     raise ValueError("Analysis geometry does not overlap the forecast grid.")
             if (source.crs, source.transform, source.shape) != (profile["crs"], profile["transform"],
                                                                (profile["height"], profile["width"])):
                 raise ValueError(f"{year}: forecast grid is not aligned.")
+            low = np.full(5, np.inf)
+            high = np.full(5, -np.inf)
+            valid_count = np.zeros(5, dtype="int64")
+            toa_count = sr_count = 0
+            for _, window in source.block_windows(1):
+                rows, cols = window.toslices()
+                local_mask = inside[rows, cols]
+                if not local_mask.any():
+                    continue
+                data = source.read((1, 2, 3, 4, 5, 9), window=window)[:, local_mask]
+                for index, values in enumerate(data[:5]):
+                    valid = values[np.isfinite(values) & (values != NODATA)]
+                    valid_count[index] += valid.size
+                    if valid.size:
+                        low[index] = min(low[index], valid.min())
+                        high[index] = max(high[index], valid.max())
+                provenance = data[5]
+                observed = provenance != NODATA
+                if (not np.isin(provenance[observed], [0, 1]).all()
+                        or (year > 2018 and (provenance == 1).any())):
+                    raise ValueError(f"{year}: invalid early-season TOA provenance.")
+                toa_count += int((provenance == 1).sum())
+                sr_count += int((provenance == 0).sum())
             bands = {}
-            for index, name in enumerate(BANDS[:5], 1):
-                data = source.read(index)[inside]
-                valid = data[np.isfinite(data) & (data != NODATA)]
-                coverage = valid.size / data.size
-                if coverage < 0.5 or valid.max() <= 0 or valid.max() <= valid.min():
+            for index, name in enumerate(BANDS[:5]):
+                coverage = float(valid_count[index] / area_pixels)
+                if coverage < 0.5 or high[index] <= 0 or high[index] <= low[index]:
                     raise ValueError(f"{year} {name}: unhealthy reflectance ({coverage:.1%} valid).")
-                bands[name] = {"valid_fraction": coverage, "min": float(valid.min()), "max": float(valid.max())}
-            provenance = source.read(9)[inside]
-            observed = provenance != NODATA
-            if (not np.isin(provenance[observed], [0, 1]).all()
-                    or (year > 2018 and (provenance == 1).any())):
-                raise ValueError(f"{year}: invalid early-season TOA provenance.")
-            health[str(year)] = {"reflectance": bands, "toa_pixels": int((provenance == 1).sum()),
-                                 "sr_pixels": int((provenance == 0).sum())}
+                bands[name] = {"valid_fraction": coverage, "min": float(low[index]), "max": float(high[index])}
+            health[str(year)] = {"reflectance": bands, "toa_pixels": toa_count, "sr_pixels": sr_count}
     return manifest, profile, inside, geom, official, health
 
 

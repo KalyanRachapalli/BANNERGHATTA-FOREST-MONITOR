@@ -209,7 +209,7 @@ def _zones(profile, pixels, probability, percentile, uncertainty, geometry, road
 @timed("raster_writing")
 def _write_raster(path, profile, bands, descriptions, provenance, cache_key):
     profile = dict(profile, count=len(bands), dtype="float32", nodata=NODATA, compress="deflate",
-                   tiled=True, blockxsize=128, blockysize=128)
+                   tiled=True, blockxsize=128, blockysize=128, predictor=3)
     with atomic_path(path) as temporary, rasterio.open(temporary, "w", **profile) as target:
         for index, (array, label) in enumerate(zip(bands, descriptions, strict=True), 1):
             target.write(array.astype("float32", copy=False), index)
