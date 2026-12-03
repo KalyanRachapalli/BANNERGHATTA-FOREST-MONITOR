@@ -46,12 +46,16 @@ from forecast_features import (
 )
 from forecast_model import (
     SEED,
+    AveragedClassifier,
     Samples,
     block_sensitivity,
+    buffered_folds,
     calibrate,
+    crossfit,
     evaluation_sample,
     fit_benchmarks,
     forest,
+    hgb_classifier,
     model_metrics,
     predict,
     residual_block_size,
@@ -65,6 +69,7 @@ LOGGER = logging.getLogger(__name__)
 DISCLAIMER = "Verify on the ground before action. Probabilities estimate the satellite-derived forest-to-built conversion proxy."
 MAIN = "multi_horizon_rf"
 THREE = "three_year_only_rf"
+ENSEMBLE = "rf_hgb_ensemble"
 MANIFEST = "forecast_manifest.json"
 
 
@@ -232,7 +237,7 @@ def _write_raster(path, profile, bands, descriptions, provenance, cache_key):
 def run_forecast(inputs: Path, output: Path, *, sample_target=5000, spacing=30., road_history=None,
                  patrol_roads=None, n_jobs=-1, select_trees=None, select_fraction=1., fast=False,
                  skip_benchmarks=False, skip_block_sensitivity=False, eval_negative_fraction=1.,
-                 persistence=False, built_prob_threshold=None, extra_features=False, neg_ratio=1):
+                 persistence=False, built_prob_threshold=None, extra_features=False, neg_ratio=1, ensemble=False):
     """Read local forecast inputs and write a completion manifest last."""
     if neg_ratio < 1 or neg_ratio >= sample_target:
         raise ValueError("--neg-ratio must be positive and smaller than the sample target.")
@@ -260,7 +265,7 @@ def run_forecast(inputs: Path, output: Path, *, sample_target=5000, spacing=30.,
     skip_benchmarks = skip_benchmarks or fast
     skip_block_sensitivity = skip_block_sensitivity or fast
     execution = {"n_jobs": workers, "fast": fast, "select_trees": select_trees, "select_fraction": select_fraction,
-                 "neg_ratio": neg_ratio, "extra_features": extra_features, "persistent_labels": persistence, "built_prob_threshold": built_prob_threshold,
+                 "ensemble": ensemble, "neg_ratio": neg_ratio, "extra_features": extra_features, "persistent_labels": persistence, "built_prob_threshold": built_prob_threshold,
                  "eval_negative_fraction": eval_negative_fraction, "benchmarks": "skipped" if skip_benchmarks else "completed",
                  "block_sensitivity": "skipped" if skip_block_sensitivity else "completed"}
     LOGGER.info("Random Forest workers: %s", workers)
@@ -305,6 +310,19 @@ def run_forecast(inputs: Path, output: Path, *, sample_target=5000, spacing=30.,
         with measure("fit_benchmarks"):
             if not skip_benchmarks:
                 models.update(fit_benchmarks(training, names, params, n_jobs=workers))
+        spatial_cv = {MAIN: cv, THREE: three_cv}
+        if ensemble:
+            with measure("ensemble"):
+                rf, _ = models[MAIN]
+                hgb = models["hist_gradient_boosting"][0] if "hist_gradient_boosting" in models else hgb_classifier().fit(training.x, training.y)
+                blend = AveragedClassifier.from_fitted(rf, hgb)
+                keep, p, fold_scores = crossfit(blend, training, buffered_folds(training, block_size))
+                calibrators[ENSEMBLE] = calibrate(training, block_size, params, area_rate, oof=(keep, p))
+                pr = float(np.mean([row["pr_auc"] for row in fold_scores]))
+                capture = float(np.mean([row["top_10_capture"] for row in fold_scores]))
+                spatial_cv[ENSEMBLE] = [{"pr_auc": pr, "top_10_capture": capture, "objective": (pr + capture) / 2,
+                                         "folds": fold_scores, "pooled_oof": model_metrics(training.y[keep], p)}]
+                models[ENSEMBLE] = (blend, None)
         with measure("block_sensitivity"):
             sensitivity = ([{"block_m": size, "status": "skipped"} for size in (1000, 2000, 5000)]
                            if skip_block_sensitivity else block_sensitivity(training, params, n_jobs=workers))
@@ -352,7 +370,7 @@ def run_forecast(inputs: Path, output: Path, *, sample_target=5000, spacing=30.,
                                 "Area metrics estimated using stratified inverse-probability weights.")
                                + " Pooled values count pixel-periods, including repeated places.",
               "training_cohorts": counts, "feature_periods": dates, "variogram": variogram,
-              "spatial_cv": {MAIN: cv, THREE: three_cv}, "cohorts": cohorts,
+              "spatial_cv": spatial_cv, "cohorts": cohorts,
               "pooled": pooled, "block_size_sensitivity": sensitivity, **details,
               "comparisons_unavailable": [] if roads else ["d_road_only", "without_d_road"],
               "driver_importance": {name: float(value) for name, value in zip(names, primary.feature_importances_, strict=True)}}
@@ -428,6 +446,7 @@ def main():
     parser.add_argument("--built-prob-threshold", type=float, help="Use the annual built_probability band to define training labels.")
     parser.add_argument("--extra-features", action="store_true", help="Add spatial neighborhoods, recent NDVI trends and the anchor reflectance source.")
     parser.add_argument("--neg-ratio", type=int, default=1, help="Negatives per positive after spatial thinning (default 1).")
+    parser.add_argument("--ensemble", action="store_true", help="Evaluate a calibrated RF+HGB probability average.")
     args = parser.parse_args()
     logging.basicConfig(level=logging.INFO, format="%(levelname)s %(message)s")
     if args.output.exists() and any(args.output.iterdir()):
@@ -459,7 +478,7 @@ def main():
                                             skip_block_sensitivity=args.skip_block_sensitivity,
                                             eval_negative_fraction=args.eval_negative_fraction,
                                             persistence=args.persistent_labels, built_prob_threshold=args.built_prob_threshold,
-                                            extra_features=args.extra_features, neg_ratio=args.neg_ratio)
+                                            extra_features=args.extra_features, neg_ratio=args.neg_ratio, ensemble=args.ensemble)
     except (EarthEngineSetupError, OSError, ValueError) as exc:
         parser.error(str(exc))
     finally:

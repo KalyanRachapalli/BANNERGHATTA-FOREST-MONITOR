@@ -6,6 +6,7 @@ from dataclasses import dataclass
 import numpy as np
 from scipy.spatial import cKDTree
 from scipy.special import expit, logit
+from sklearn.base import BaseEstimator, ClassifierMixin, clone
 from sklearn.ensemble import HistGradientBoostingClassifier, RandomForestClassifier
 from sklearn.linear_model import LogisticRegression
 from sklearn.metrics import average_precision_score, brier_score_loss, roc_auc_score
@@ -173,8 +174,6 @@ def forest(params, *, n_jobs=2):
 
 def crossfit(estimator, data, folds, columns=None):
     """Return each training pixel's mean prediction from its spatial held-out folds."""
-    from sklearn.base import clone
-
     x = data.x if columns is None else data.x[:, columns]
     votes, counts = np.zeros(len(x)), np.zeros(len(x), dtype=int)
     scores = []
@@ -292,11 +291,39 @@ def block_sensitivity(data, params, *, n_jobs=2):
     return rows
 
 
+def hgb_classifier():
+    return HistGradientBoostingClassifier(random_state=SEED, max_iter=100)
+
+
+class AveragedClassifier(ClassifierMixin, BaseEstimator):
+    """Equal-weight average of RF and HGB probabilities."""
+
+    def __init__(self, rf, hgb):
+        self.rf = rf
+        self.hgb = hgb
+
+    def fit(self, x, y):
+        self.rf_ = clone(self.rf).fit(x, y)
+        self.hgb_ = clone(self.hgb).fit(x, y)
+        self.classes_ = self.rf_.classes_
+        return self
+
+    @classmethod
+    def from_fitted(cls, rf, hgb):
+        model = cls(rf, hgb)
+        model.rf_, model.hgb_ = rf, hgb
+        model.classes_ = rf.classes_
+        return model
+
+    def predict_proba(self, x):
+        return (self.rf_.predict_proba(x) + self.hgb_.predict_proba(x)) / 2
+
+
 def fit_benchmarks(data, names, params, *, n_jobs=2):
     """Refit all comparisons on precisely the training cohorts used by the RF."""
     all_columns = list(range(len(names)))
     definitions = {
-        "hist_gradient_boosting": (HistGradientBoostingClassifier(random_state=SEED, max_iter=100), all_columns),
+        "hist_gradient_boosting": (hgb_classifier(), all_columns),
         "logistic_regression": (make_pipeline(StandardScaler(), LogisticRegression(max_iter=400)), all_columns),
     }
     for feature in ("d_road", "d_edge"):

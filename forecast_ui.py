@@ -150,7 +150,7 @@ def _accuracy_tab(report):
             st.info("Benchmark models were skipped for this run.")
         st.dataframe([_table_row(name, scores) for name, scores in report["pooled"].items()
                       if not name.startswith("without_")], hide_index=True)
-        st.caption("The two Random Forest horizon models use calibrated probabilities. Other comparisons report raw scores.")
+        st.caption("The Random Forest horizon models and optional ensemble use calibrated probabilities. The standalone benchmarks report raw scores.")
         if report["comparisons_unavailable"]:
             st.caption("Road-only and road-exclusion comparisons require dated historical OSM input.")
     with st.expander("Multi-Horizon vs. 3-Year-Only Gain"):
