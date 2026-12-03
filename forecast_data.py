@@ -30,6 +30,7 @@ EXPORT_RECIPE = "forecast-annual-v1"  # Bump when compositing, masks or sources 
 YEARS = range(2016, 2027)
 BANDS = ("red", "nir", "swir1", "swir2", "blue", "elevation_m", "slope_deg", "aspect_deg",
          "toa_fallback", "land_cover", "prior_year_rain_anomaly")
+BUILT_PROB_BAND = "built_probability"
 TREE, BUILT = 1, 6
 NODATA = -9999.0
 REFLECTANCE = ["B4", "B8", "B11", "B12", "B2"]
@@ -42,7 +43,7 @@ def write_json(path: Path, payload) -> None:
         temporary.write_text(json.dumps(payload, indent=2, allow_nan=False), encoding="utf-8")
 
 
-def _export_year(ee, region, year, climatology):
+def _export_year(ee, region, year, climatology, *, include_built_probability=False):
     start, end = f"{year}-01-01", f"{year}-05-01"
     dw = ee.ImageCollection("GOOGLE/DYNAMICWORLD/V1").filterBounds(region).filterDate(start, end)
     cover = dw.select(COVER).mean()
@@ -76,6 +77,8 @@ def _export_year(ee, region, year, climatology):
     result = (composite.rename(list(BANDS[:5]))
               .addBands(terrain.select(["elevation", "slope", "aspect"], list(BANDS[5:8])))
               .addBands(fallback).addBands(land).addBands(anomaly))
+    if include_built_probability:
+        result = result.addBands(cover.select("built").updateMask(dw.select("label").count().gte(3)).rename(BUILT_PROB_BAND))
     return result.clip(region).toFloat(), {"sr_scenes": sr_count, "matched_toa_scenes": toa_count}
 
 
@@ -91,7 +94,7 @@ def _file_digest(path):
         return hashlib.file_digest(stream, "sha256").hexdigest()
 
 
-def _export_cached_year(ee, region, bounds, year, climatology, year_bundle, settings, key):
+def _export_cached_year(ee, region, bounds, year, climatology, year_bundle, settings, key, bands=BANDS):
     cache = settings.cache_dir / "forecast_downloads" / f"{year}-{key}"
     saved = cache / f"annual_{year}.tif"
     metadata = cache / "export.json"
@@ -107,9 +110,9 @@ def _export_cached_year(ee, region, bounds, year, climatology, year_bundle, sett
     except (OSError, ValueError, KeyError):
         pass
 
-    image, counts = _export_year(ee, region, year, climatology)
+    image, counts = _export_year(ee, region, year, climatology, include_built_probability=BUILT_PROB_BAND in bands)
     _export_tiled_stack(ee, image, bounds, region, year_bundle, settings,
-                        band_descriptions=BANDS, reflectance_band_count=5)
+                        band_descriptions=bands, reflectance_band_count=5)
     with atomic_path(saved) as temporary:
         shutil.copyfile(year_bundle.stack_path, temporary)
         digest = _file_digest(temporary)
@@ -118,7 +121,7 @@ def _export_cached_year(ee, region, bounds, year, climatology, year_bundle, sett
     return counts
 
 
-def acquire_live_inputs(root: Path, settings: PipelineSettings) -> None:
+def acquire_live_inputs(root: Path, settings: PipelineSettings, *, include_built_probability=False) -> None:
     """Download native 10 m forecast sidecars without rebuilding Part 1."""
     settings = replace(settings, scale_meters=10, nodata=NODATA)
     root.mkdir(parents=True, exist_ok=True)
@@ -134,10 +137,11 @@ def acquire_live_inputs(root: Path, settings: PipelineSettings) -> None:
     series.mkdir(exist_ok=True)
     counts = {}
     geometry = boundaries.loc[boundaries["name"] != "park_boundary", "geometry"].union_all()
+    bands = (*BANDS, BUILT_PROB_BAND) if include_built_probability else BANDS
     for year in YEARS:
         year_bundle = replace(bundle, directory=series / str(year), stack_path=series / f"annual_{year}.tif")
-        key = _export_key(year, geometry, bounds, settings)
-        counts[str(year)] = _export_cached_year(ee, region, bounds, year, climatology, year_bundle, settings, key)
+        key = _export_key(year, geometry, bounds, settings, bands)
+        counts[str(year)] = _export_cached_year(ee, region, bounds, year, climatology, year_bundle, settings, key, bands)
     _fetch_roads(bundle, bounds)  # Current roads are used only for patrol distances.
     write_json(root / "forecast_inputs.json", {"schema": SCHEMA, "provenance": "REAL",
                "sources": ["COPERNICUS/S2_SR_HARMONIZED", "COPERNICUS/S2_HARMONIZED",
@@ -164,7 +168,7 @@ def validate_inputs(root: Path):
     health = {}
     for year in YEARS:
         with rasterio.open(annual_path(root, year)) as source:
-            if source.descriptions != BANDS or source.nodata != NODATA:
+            if source.descriptions not in (BANDS, (*BANDS, BUILT_PROB_BAND)) or source.nodata != NODATA:
                 raise ValueError(f"{year}: forecast bands or nodata differ from the {SCHEMA} contract.")
             if year == YEARS.start:
                 profile = source.profile
@@ -215,7 +219,7 @@ def validate_inputs(root: Path):
     return manifest, profile, inside, geom, official, health
 
 
-def generate_demo(root: Path, seed: int = 42) -> None:
+def generate_demo(root: Path, seed: int = 42, *, include_built_probability=False) -> None:
     """Generate repeatable, clearly synthetic annual conversions for offline checks."""
     rng = np.random.default_rng(seed)
     size = 144
@@ -234,7 +238,8 @@ def generate_demo(root: Path, seed: int = 42) -> None:
     slope = 3 + 12 * (np.sin(rows / 19) ** 2)
     noise = rng.normal(0, 0.012, land.shape)
     hazard = (0.004 + 0.024 * (cols % 39 < 12)) * (0.55 + (slope < 9))
-    profile = {"driver": "GTiff", "dtype": "float32", "count": len(BANDS), "nodata": NODATA, "crs": "EPSG:32643",
+    bands = (*BANDS, BUILT_PROB_BAND) if include_built_probability else BANDS
+    profile = {"driver": "GTiff", "dtype": "float32", "count": len(bands), "nodata": NODATA, "crs": "EPSG:32643",
                    "width": size, "height": size, "transform": transform, "compress": "deflate"}
     roads = {}
     for year in YEARS:
@@ -247,9 +252,13 @@ def generate_demo(root: Path, seed: int = 42) -> None:
             np.where(forest, .06, .14) + noise, elevation, slope, (cols * 6) % 360,
             (cols > 130) & (year <= 2018), land, 0.13 * np.sin(year + rows / 160),
         ]).astype("float32")
+        if include_built_probability:
+            # A deterministic mock score, with no changes to the original synthetic bands or RNG.
+            built_score = np.where(land == BUILT, .75 + .2 * np.sin(cols / 20), .15).astype("float32")
+            sample = np.concatenate((sample, built_score[None]), axis=0)
         with rasterio.open(annual_path(root, year), "w", **profile) as target:
             target.write(sample)
-            target.descriptions = BANDS
+            target.descriptions = bands
         roads[str(year)] = {"as_of": f"{year}-04-30", "path": "demo_roads.geojson"}
     gpd.GeoDataFrame(geometry=[LineString([(775000 + col * 10, 1408560), (775000 + col * 10, 1410000)])
                                for col in (6, 45, 84, 123)], crs=profile["crs"]).to_file(

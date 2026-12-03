@@ -76,7 +76,8 @@ def _write_csv(path, rows):
 
 
 @timed("train_samples")
-def _train_samples(root, profile, inside, geometry, roads, sample_target, spacing):
+def _train_samples(root, profile, inside, geometry, roads, sample_target, spacing, *,
+                   persistence=False, built_prob_threshold=None):
     arrays, counts, dates = [], [], {}
     by_anchor = {}
     for anchor, end in TRAIN:
@@ -85,7 +86,11 @@ def _train_samples(root, profile, inside, geometry, roads, sample_target, spacin
     for anchor, endpoints in sorted(by_anchor.items()):
         x, xy, pixels, _, dates[str(anchor)] = anchor_predictors(root, anchor, profile, inside, geometry, roads.get(anchor))
         for end in endpoints:
-            eligible, endpoint_labels, _ = labeled_outcomes(root, end, pixels)
+            label_counts = {}
+            eligible, endpoint_labels, _ = labeled_outcomes(
+                root, end, pixels, persistence=persistence, built_prob_threshold=built_prob_threshold,
+                outcome_cutoff=2021, diagnostics=label_counts if persistence or built_prob_threshold is not None else None,
+            )
             horizon = end - anchor
             labelled = np.flatnonzero(eligible)
             y = endpoint_labels[eligible]
@@ -96,7 +101,7 @@ def _train_samples(root, profile, inside, geometry, roads, sample_target, spacin
                            "observed": len(y), "positives": int(y.sum()), "sampled": len(chosen),
                            "sampled_positives": len(chosen) // 2, "sampled_negatives": len(chosen) // 2,
                            "positive_fraction": float(y.mean()) if len(y) else None,
-                           "sampled_positive_fraction": .5 if len(chosen) else None})
+                           "sampled_positive_fraction": .5 if len(chosen) else None, **label_counts})
             # Share the per-anchor float32 matrix. Set the horizon only on selected rows.
             sample_x = x[chosen]
             sample_x[:, horizon_col] = horizon
@@ -220,10 +225,13 @@ def _write_raster(path, profile, bands, descriptions, provenance, cache_key):
 
 def run_forecast(inputs: Path, output: Path, *, sample_target=5000, spacing=30., road_history=None,
                  patrol_roads=None, n_jobs=-1, select_trees=None, select_fraction=1., fast=False,
-                 skip_benchmarks=False, skip_block_sensitivity=False, eval_negative_fraction=1.):
+                 skip_benchmarks=False, skip_block_sensitivity=False, eval_negative_fraction=1.,
+                 persistence=False, built_prob_threshold=None):
     """Read local forecast inputs and write a completion manifest last."""
     if not 2 <= sample_target <= 20_000 or not np.isfinite(spacing) or spacing < 10:
         raise ValueError("Use 2–20,000 samples per cohort and a minimum spacing of at least 10 m.")
+    if built_prob_threshold is not None and not 0 < built_prob_threshold <= 1:
+        raise ValueError("--built-prob-threshold must be in (0, 1].")
     if not 0 < eval_negative_fraction <= 1:
         raise ValueError("--eval-negative-fraction must be in (0, 1].")
     if select_trees is not None and select_trees < 1:
@@ -242,6 +250,7 @@ def run_forecast(inputs: Path, output: Path, *, sample_target=5000, spacing=30.,
     skip_benchmarks = skip_benchmarks or fast
     skip_block_sensitivity = skip_block_sensitivity or fast
     execution = {"n_jobs": workers, "fast": fast, "select_trees": select_trees, "select_fraction": select_fraction,
+                 "persistent_labels": persistence, "built_prob_threshold": built_prob_threshold,
                  "eval_negative_fraction": eval_negative_fraction, "benchmarks": "skipped" if skip_benchmarks else "completed",
                  "block_sensitivity": "skipped" if skip_block_sensitivity else "completed"}
     LOGGER.info("Random Forest workers: %s", workers)
@@ -260,7 +269,8 @@ def run_forecast(inputs: Path, output: Path, *, sample_target=5000, spacing=30.,
         if patrol_roads is None and (inputs / "osm_roads.geojson").is_file():
             patrol_roads = inputs / "osm_roads.geojson"
         names = (*FEATURES, "d_road") if roads else FEATURES
-    training, counts, dates = _train_samples(inputs, profile, inside, geometry, roads, sample_target, spacing)
+    training, counts, dates = _train_samples(inputs, profile, inside, geometry, roads, sample_target, spacing,
+                                            persistence=persistence, built_prob_threshold=built_prob_threshold)
     three = training.subset(training.horizon == 3)
     three_rows = [row for row in counts if row["horizon"] == 3]
     area_rate = sum(row["positives"] for row in three_rows) / max(1, sum(row["observed"] for row in three_rows))
@@ -402,6 +412,8 @@ def main():
     parser.add_argument("--skip-block-sensitivity", action="store_true", help="Skip the 1/2/5 km sensitivity fits.")
     parser.add_argument("--eval-negative-fraction", type=float, default=1.,
                         help="Fraction of held-out negatives scored per reflectance stratum; metrics are weighted.")
+    parser.add_argument("--persistent-labels", action="store_true", help="Require positive training outcomes to persist into the next eligible year when available.")
+    parser.add_argument("--built-prob-threshold", type=float, help="Use the annual built_probability band to define training labels.")
     args = parser.parse_args()
     logging.basicConfig(level=logging.INFO, format="%(levelname)s %(message)s")
     if args.output.exists() and any(args.output.iterdir()):
@@ -421,16 +433,18 @@ def main():
             with measure("data_acquisition"):
                 if args.mode == "live":
                     acquire_live_inputs(inputs, PipelineSettings(gee_project_id=os.environ.get("GEE_PROJECT_ID", ""),
-                                                                 official_esz_path=args.official_esz))
+                                                                 official_esz_path=args.official_esz),
+                                        include_built_probability=args.built_prob_threshold is not None)
                 elif args.mode == "synthetic":
-                    generate_demo(inputs)
+                    generate_demo(inputs, include_built_probability=args.built_prob_threshold is not None)
                     roads = roads or inputs / "demo_road_history.json"
             report, manifest = run_forecast(inputs, args.output, sample_target=args.samples, spacing=args.spacing_m,
                                             road_history=roads, patrol_roads=args.patrol_roads, n_jobs=args.n_jobs,
                                             select_trees=args.select_trees, select_fraction=args.select_fraction,
                                             fast=args.fast, skip_benchmarks=args.skip_benchmarks,
                                             skip_block_sensitivity=args.skip_block_sensitivity,
-                                            eval_negative_fraction=args.eval_negative_fraction)
+                                            eval_negative_fraction=args.eval_negative_fraction,
+                                            persistence=args.persistent_labels, built_prob_threshold=args.built_prob_threshold)
     except (EarthEngineSetupError, OSError, ValueError) as exc:
         parser.error(str(exc))
     finally:

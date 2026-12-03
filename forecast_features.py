@@ -9,10 +9,11 @@ import geopandas as gpd
 import numpy as np
 import rasterio
 from rasterio.features import rasterize
+from rasterio.windows import Window
 from scipy.ndimage import distance_transform_edt
 
 from feature_policy import assert_features_precede_t0
-from forecast_data import BUILT, NODATA, TREE, annual_path
+from forecast_data import BUILT, BUILT_PROB_BAND, NODATA, TREE, annual_path
 
 TRAIN = tuple((year, year + horizon) for year in range(2016, 2021)
               for horizon in (1, 2, 3) if year + horizon <= 2021)
@@ -158,12 +159,68 @@ def anchor_predictors(root, year, profile, mask, boundary, road=None):
     return np.column_stack(columns).astype("float32"), xy, pixels, (anchor[8] == 1) | early_toa, dates
 
 
-def labeled_outcomes(root, end, pixels):
-    """Only observed, confidently classified endpoints can be scored."""
-    with rasterio.open(annual_path(root, end)) as source:
-        land, toa = source.read((10, 9))[:, pixels[0], pixels[1]]
-    eligible = np.isin(land, np.arange(9)) & np.isin(toa, [0, 1])
-    return eligible, (land == BUILT).astype("uint8"), toa == 1
+def _endpoint(root, year, pixels, threshold):
+    with rasterio.open(annual_path(root, year)) as source:
+        bands = [10, 9]
+        if threshold is not None:
+            if BUILT_PROB_BAND not in source.descriptions:
+                raise ValueError(f"{year} does not have a {BUILT_PROB_BAND} band. Use a forecast bundle with built probabilities.")
+            bands.append(source.descriptions.index(BUILT_PROB_BAND) + 1)
+        rows, cols = pixels
+        if not len(rows):
+            data = np.empty((len(bands), 0), dtype="float32")
+        else:
+            top, left = int(rows.min()), int(cols.min())
+            window = Window(left, top, int(cols.max()) - left + 1, int(rows.max()) - top + 1)
+            data = source.read(bands, window=window)[:, rows - top, cols - left]
+    land, toa = data[:2]
+    suitable = np.isin(toa, [0, 1])
+    argmax = np.isin(land, np.arange(9)) & suitable, land == BUILT
+    if threshold is None:
+        return argmax, None, toa == 1
+    score = data[2]
+    probability = suitable & (score >= 0) & (score <= 1), score >= threshold
+    return argmax, probability, toa == 1
+
+
+def _persistent(endpoint, following):
+    observed, positive = endpoint
+    next_observed, next_positive = following
+    return observed & (~positive | next_observed), positive & next_positive
+
+
+def _label_changes(base, variant, name):
+    base_observed, base_positive = base
+    observed, positive = variant
+    return {f"{name}_changed": int(((positive != base_positive) & observed & base_observed).sum()),
+            f"{name}_excluded": int((base_observed & ~observed).sum()),
+            f"{name}_added": int((observed & ~base_observed).sum())}
+
+
+def labeled_outcomes(root, end, pixels, *, persistence=False, built_prob_threshold=None,
+                     outcome_cutoff=None, diagnostics=None):
+    """Apply optional training labels, with follow-up observations bounded by the cutoff."""
+    base, probability, toa = _endpoint(root, end, pixels, built_prob_threshold)
+    selected = base if probability is None else probability
+    if probability is not None and diagnostics is not None:
+        diagnostics.update(_label_changes(base, probability, "probability"))
+    if persistence:
+        next_year = end + 1
+        # For clean training, never read a follow-up observation past 2021.
+        follow = (outcome_cutoff is None or next_year <= outcome_cutoff) and annual_path(root, next_year).is_file()
+        if follow:
+            next_base, next_probability, _ = _endpoint(root, next_year, pixels, built_prob_threshold)
+            persistent = _persistent(base, next_base)
+            selected = persistent if next_probability is None else _persistent(selected, next_probability)
+        else:
+            persistent = base
+        if diagnostics is not None:
+            diagnostics["persistence_follow_up"] = next_year if follow else "endpoint_only"
+            diagnostics.update(_label_changes(base, persistent, "persistence"))
+    if diagnostics is not None:
+        diagnostics.update(_label_changes(base, selected, "combined"))
+    eligible, labels = selected
+    return eligible, labels.astype("uint8"), toa
 
 
 def thin_sample(y, xy, max_samples, min_distance, seed):

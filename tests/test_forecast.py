@@ -182,3 +182,28 @@ def test_export_cache_reuses_download_and_invalidates_on_changed_key_or_corrupti
     (settings.cache_dir / "forecast_downloads" / f"2016-{key}" / "annual_2016.tif").write_bytes(b"corrupt")
     forecast_data._export_cached_year(None, None, geometry.bounds, 2016, None, second, settings, key)
     assert export.call_count == 3
+
+def test_persistence_and_probability_labels_respect_follow_up_cutoff(tmp_path):
+    from forecast_features import labeled_outcomes
+
+    generate_demo(tmp_path, include_built_probability=True)
+    pixels = np.array([10, 10, 10, 10]), np.array([10, 11, 12, 13])
+    for year, cover in ((2020, [6, 6, 6, 1]), (2021, [6, 1, NODATA, 6])):
+        with rasterio.open(annual_path(tmp_path, year), "r+") as raster:
+            for band, new in ((9, [0, 0, 0, 0]), (10, cover), (12, [.8, .6, .9, .3])):
+                values = raster.read(band)
+                values[pixels] = new
+                raster.write(values, band)
+    diagnostic = {}
+    valid, labels, _ = labeled_outcomes(tmp_path, 2020, pixels, persistence=True,
+                                         outcome_cutoff=2021, diagnostics=diagnostic)
+    assert valid.tolist() == [True, True, False, True]
+    assert labels[valid].tolist() == [1, 0, 0]
+    assert diagnostic["persistence_changed"] == diagnostic["persistence_excluded"] == 1
+
+    diagnostic = {}
+    valid, labels, _ = labeled_outcomes(tmp_path, 2020, pixels, persistence=True,
+                                         outcome_cutoff=2020, built_prob_threshold=.75, diagnostics=diagnostic)
+    assert valid.all() and labels.tolist() == [1, 0, 1, 0]
+    assert diagnostic["persistence_follow_up"] == "endpoint_only"
+    assert diagnostic["probability_changed"] == 1
