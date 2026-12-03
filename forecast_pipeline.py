@@ -454,7 +454,7 @@ def run_forecast(inputs: Path, output: Path, *, sample_target=5000, spacing=30.,
             if not len(x):
                 raise ValueError("The 2026 composite contains no eligible standing forest.")
             x[:, FEATURES.index("horizon_years")] = 3
-            raw, spread = predict(primary, x, variance=True)
+            raw, spread = predict(primary, x, variance=True, moment_jobs=workers)
             probability = forecast_calibration.apply(raw)
             percentile = (rankdata(probability, method="average") - .5) / len(probability) * 100
     with atomic_path(model_dir / "forecast_rf.joblib") as temporary:

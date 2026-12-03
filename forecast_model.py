@@ -401,26 +401,42 @@ def fit_benchmarks(data, names, params, *, n_jobs=2, ablation_trees=None, skip_a
     return {name: (model.fit(data.x[:, columns], data.y), columns) for name, (model, columns) in definitions.items()}
 
 
-def predict(model, features, columns=None, *, batch=30_000, variance=False):
+def _tree_moments(trees, block):
+    total = np.zeros(len(block), dtype="float64")
+    squared = np.zeros_like(total)
+    for tree in trees:
+        votes = tree.predict_proba(block)[:, 1]
+        total += votes
+        np.square(votes, out=votes)
+        squared += votes
+    return total, squared
+
+
+def predict(model, features, columns=None, *, batch=30_000, variance=False, moment_jobs=1):
     means = np.empty(len(features), dtype="float64")
     spreads = np.empty_like(means) if variance else None
     for start in range(0, len(features), batch):
         window = slice(start, start + batch)
         block = features[window] if columns is None else features[window][:, columns]
-        if variance:
-            if spreads is None:
-                raise RuntimeError("Variance output was not initialized.")
-            total, squared = np.zeros(len(block)), np.zeros(len(block))
-            for tree in model.estimators_:
-                votes = tree.predict_proba(block)[:, 1]
-                total += votes
-                np.square(votes, out=votes)
-                squared += votes
-            tree_count = len(model.estimators_)
-            means[window] = total / tree_count
-            squared /= tree_count
-            np.subtract(squared, np.square(means[window]), out=squared)
-            np.maximum(squared, 0, out=spreads[window])
-        else:
+        if spreads is None:
             means[window] = model.predict_proba(block)[:, 1]
+            continue
+        trees = model.estimators_
+        if moment_jobs == 1:
+            total, squared = _tree_moments(trees, block)
+        else:
+            # Limit partial buffers to the requested worker count, then reduce in tree order.
+            size = (len(trees) + moment_jobs - 1) // moment_jobs
+            with threadpool_limits(limits=1):
+                moments = Parallel(n_jobs=moment_jobs, prefer="threads")(
+                    delayed(_tree_moments)(trees[i:i + size], block) for i in range(0, len(trees), size)
+                )
+            total, squared = moments[0]
+            for partial_total, partial_squared in moments[1:]:
+                total += partial_total
+                squared += partial_squared
+        means[window] = total / len(trees)
+        squared /= len(trees)
+        np.subtract(squared, np.square(means[window]), out=squared)
+        np.maximum(squared, 0, out=spreads[window])
     return means, spreads

@@ -141,9 +141,10 @@ def test_chunked_inference_matches_tree_probability_matrix():
     model = forest({"n_estimators": 13, "max_depth": 3}).fit(x, y)
     votes = np.stack([tree.predict_proba(x)[:, 1] for tree in model.estimators_])
     for batch in (1, 8, 37):
-        mean, variance = predict(model, x, batch=batch, variance=True)
-        np.testing.assert_allclose(mean, votes.mean(axis=0), rtol=0, atol=1e-12)
-        np.testing.assert_allclose(variance, votes.var(axis=0), rtol=0, atol=1e-12)
+        for workers in (1, 2, 4):
+            mean, variance = predict(model, x, batch=batch, variance=True, moment_jobs=workers)
+            np.testing.assert_allclose(mean, votes.mean(axis=0), rtol=0, atol=1e-12)
+            np.testing.assert_allclose(variance, votes.var(axis=0), rtol=0, atol=1e-12)
 
 def test_export_cache_reuses_download_and_invalidates_on_changed_key_or_corruption(tmp_path, monkeypatch):
     from dataclasses import replace
