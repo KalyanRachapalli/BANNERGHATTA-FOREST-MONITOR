@@ -83,3 +83,18 @@ def test_invalid_live_numeric_arguments_fail_without_acquisition(tmp_path, monke
         forecast_pipeline.main()
     assert result.value.code == 2
     assert "error:" in capsys.readouterr().err
+
+def test_parallel_fold_predictions_match_sequential():
+    from forecast_model import Samples, crossfit, forest
+
+    rng = np.random.default_rng(42)
+    x = rng.normal(size=(48, 5)).astype("float32")
+    y = np.arange(48) % 2
+    data = Samples(x, y, x[:, :2], np.full(len(y), 3))
+    folds = [(np.arange(24), np.arange(24, 48)), (np.arange(24, 48), np.arange(24))]
+    model = forest({"n_estimators": 18}, n_jobs=1)
+    left = crossfit(model, data, folds)
+    right = crossfit(model, data, folds, fold_jobs=2)
+    np.testing.assert_array_equal(left[0], right[0])
+    np.testing.assert_allclose(left[1], right[1], rtol=0, atol=1e-14)
+    assert left[2] == right[2]

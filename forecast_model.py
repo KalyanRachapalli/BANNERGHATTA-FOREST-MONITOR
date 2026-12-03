@@ -4,6 +4,8 @@ from __future__ import annotations
 from dataclasses import dataclass
 
 import numpy as np
+from joblib import Parallel, delayed
+from threadpoolctl import threadpool_limits
 from scipy.spatial import cKDTree
 from scipy.special import expit, logit
 from sklearn.base import BaseEstimator, ClassifierMixin, clone
@@ -183,24 +185,48 @@ def forest(params, *, n_jobs=2):
     return RandomForestClassifier(**params, random_state=SEED, n_jobs=n_jobs)
 
 
-def crossfit(estimator, data, folds, columns=None):
-    """Return each training pixel's mean prediction from its spatial held-out folds."""
-    x = data.x if columns is None else data.x[:, columns]
-    votes, counts = np.zeros(len(x)), np.zeros(len(x), dtype=int)
+def _fold_predict(estimator, x, y, train, valid, serial_trees=False):
+    fitted = clone(estimator)
+    if serial_trees and isinstance(fitted, RandomForestClassifier):
+        fitted.set_params(n_jobs=1)
+    fitted.fit(x[train], y[train])
+    return fitted.predict_proba(x[valid])[:, 1]
+
+
+def _fold_scores(y, folds, probabilities):
+    votes, counts = np.zeros(len(y)), np.zeros(len(y), dtype=int)
     scores = []
-    for train, valid in folds:
-        fitted = clone(estimator).fit(x[train], data.y[train])
-        p = fitted.predict_proba(x[valid])[:, 1]
+    for (train, valid), p in zip(folds, probabilities, strict=True):
         votes[valid] += p
         counts[valid] += 1
-        metrics = model_metrics(data.y[valid], p)
+        metrics = model_metrics(y[valid], p)
         scores.append({"training": len(train), "validation": len(valid),
                        "pr_auc": metrics["pr_auc"], "top_10_capture": metrics["top_area"]["10"]["capture"]})
     keep = counts > 0
     return keep, votes[keep] / counts[keep], scores
 
 
-def select_forest(data, block_size, *, n_jobs=2, select_trees=None, select_fraction=1., with_oof=False):
+def _candidate_predictions(estimators, data, folds, *, fold_jobs):
+    if fold_jobs == 1:
+        return [_fold_predict(model, data.x, data.y, train, valid)
+                for model in estimators for train, valid in folds]
+    # Keep tree and native-library work serial inside each independent fit.
+    with threadpool_limits(limits=1):
+        return Parallel(n_jobs=fold_jobs, prefer="threads", batch_size=1)(
+            delayed(_fold_predict)(model, data.x, data.y, train, valid, serial_trees=True)
+            for model in estimators for train, valid in folds
+        )
+
+
+def crossfit(estimator, data, folds, columns=None, *, fold_jobs=1):
+    """Return training scores in fold order, regardless of completion order."""
+    subset = data if columns is None else Samples(data.x[:, columns], data.y, data.xy, data.horizon)
+    probabilities = _candidate_predictions([estimator], subset, folds, fold_jobs=fold_jobs)
+    return _fold_scores(data.y, folds, probabilities)
+
+
+def select_forest(data, block_size, *, n_jobs=2, select_trees=None, select_fraction=1., with_oof=False,
+                  fold_jobs=1):
     """Tune on training cohorts only, with equal weight on PR and top-10 capture."""
     folds = buffered_folds(data, block_size)
     if len(folds) < 2:
@@ -219,9 +245,13 @@ def select_forest(data, block_size, *, n_jobs=2, select_trees=None, select_fract
     results = []
     best = None
     oof = None
-    for params in CANDIDATES:
-        candidate = {**params, "n_estimators": min(params["n_estimators"], select_trees or params["n_estimators"])}
-        keep, p, scores = crossfit(forest(candidate, n_jobs=n_jobs), data, selection_folds)
+    candidates = [{**params, "n_estimators": min(params["n_estimators"], select_trees or params["n_estimators"])}
+                  for params in CANDIDATES]
+    predictions = _candidate_predictions([forest(candidate, n_jobs=n_jobs) for candidate in candidates],
+                                         data, selection_folds, fold_jobs=fold_jobs)
+    for index, (params, candidate) in enumerate(zip(CANDIDATES, candidates, strict=True)):
+        start = index * len(selection_folds)
+        keep, p, scores = _fold_scores(data.y, selection_folds, predictions[start:start + len(selection_folds)])
         metrics = model_metrics(data.y[keep], p)
         pr = float(np.mean([row["pr_auc"] for row in scores]))
         capture = float(np.mean([row["top_10_capture"] for row in scores]))

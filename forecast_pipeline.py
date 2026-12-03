@@ -288,9 +288,10 @@ def run_forecast(inputs: Path, output: Path, *, sample_target=5000, spacing=30.,
     # Small fits spend more time dispatching work than growing trees at higher worker counts.
     automatic = min(2 if sample_target <= 1000 else 4, max(1, cores - 1))
     workers = automatic if n_jobs == -1 else min(n_jobs, cores)
+    cv_workers = min(6, max(1, cores - 1)) if n_jobs == -1 else workers
     skip_benchmarks = skip_benchmarks or fast
     skip_block_sensitivity = skip_block_sensitivity or fast
-    execution = {"n_jobs": workers, "requested_n_jobs": n_jobs,
+    execution = {"n_jobs": workers, "requested_n_jobs": n_jobs, "cv_workers": cv_workers,
                  "training_label_rule": {"endpoint": "built_probability" if built_prob_threshold is not None else "argmax",
                                          "threshold": built_prob_threshold, "require_persistence": persistence},
                  "test_label_rule": "argmax_endpoint", "fast": fast, "select_trees": select_trees, "select_fraction": select_fraction,
@@ -327,7 +328,7 @@ def run_forecast(inputs: Path, output: Path, *, sample_target=5000, spacing=30.,
     with threadpool_limits(limits=min(workers, 2)):
         with measure("select_forest"):
             selection = {"n_jobs": workers, "select_trees": select_trees,
-                         "select_fraction": select_fraction, "with_oof": True}
+                         "select_fraction": select_fraction, "with_oof": True, "fold_jobs": cv_workers}
             params, cv, main_oof = select_forest(training, block_size, **selection)
             three_params, three_cv, three_oof = select_forest(three, block_size, **selection)
             if fast:
