@@ -131,3 +131,16 @@ def test_training_reuses_anchor_features_without_changing_matrices(tmp_path, mon
         expected.append(features[valid][chosen])
     assert Counter(calls) == Counter({start: 1 for start, _ in TRAIN})
     assert np.allclose(actual.x, np.concatenate(expected), rtol=0, atol=0)
+
+def test_chunked_inference_matches_tree_probability_matrix():
+    from forecast_model import forest, predict
+
+    rng = np.random.default_rng(42)
+    x = rng.normal(size=(37, 5)).astype("float32")
+    y = (x[:, 0] > 0).astype(int)
+    model = forest({"n_estimators": 13, "max_depth": 3}).fit(x, y)
+    votes = np.stack([tree.predict_proba(x)[:, 1] for tree in model.estimators_])
+    for batch in (1, 8, 37):
+        mean, variance = predict(model, x, batch=batch, variance=True)
+        np.testing.assert_allclose(mean, votes.mean(axis=0), rtol=0, atol=1e-12)
+        np.testing.assert_allclose(variance, votes.var(axis=0), rtol=0, atol=1e-12)

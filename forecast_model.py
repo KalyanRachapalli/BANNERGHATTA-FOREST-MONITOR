@@ -320,9 +320,13 @@ def predict(model, features, columns=None, *, batch=30_000, variance=False):
             for tree in model.estimators_:
                 votes = tree.predict_proba(block)[:, 1]
                 total += votes
-                squared += votes ** 2
-            means[window] = total / len(model.estimators_)
-            spreads[window] = np.maximum(0, squared / len(model.estimators_) - means[window] ** 2)
+                np.square(votes, out=votes)
+                squared += votes
+            tree_count = len(model.estimators_)
+            means[window] = total / tree_count
+            squared /= tree_count
+            np.subtract(squared, np.square(means[window]), out=squared)
+            np.maximum(squared, 0, out=spreads[window])
         else:
             means[window] = model.predict_proba(block)[:, 1]
     return means, spreads
