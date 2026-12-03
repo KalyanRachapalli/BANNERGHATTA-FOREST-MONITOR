@@ -290,7 +290,10 @@ def run_forecast(inputs: Path, output: Path, *, sample_target=5000, spacing=30.,
     workers = automatic if n_jobs == -1 else min(n_jobs, cores)
     skip_benchmarks = skip_benchmarks or fast
     skip_block_sensitivity = skip_block_sensitivity or fast
-    execution = {"n_jobs": workers, "fast": fast, "select_trees": select_trees, "select_fraction": select_fraction,
+    execution = {"n_jobs": workers, "requested_n_jobs": n_jobs,
+                 "training_label_rule": {"endpoint": "built_probability" if built_prob_threshold is not None else "argmax",
+                                         "threshold": built_prob_threshold, "require_persistence": persistence},
+                 "test_label_rule": "argmax_endpoint", "fast": fast, "select_trees": select_trees, "select_fraction": select_fraction,
                  "forecast_model": "refit_through_2026" if refit_final else MAIN,
                  "evaluation_model": MAIN, "ensemble": ensemble, "neg_ratio": neg_ratio, "extra_features": extra_features, "persistent_labels": persistence, "built_prob_threshold": built_prob_threshold,
                  "eval_negative_fraction": eval_negative_fraction, "benchmarks": "skipped" if skip_benchmarks else "completed",
@@ -422,7 +425,7 @@ def run_forecast(inputs: Path, output: Path, *, sample_target=5000, spacing=30.,
     # All reported TEST scores were written above, before a possible production refit.
     # The frozen refit uses later outcomes and therefore has no held-out TEST metrics.
     forecast_calibration = calibrators[MAIN]
-    estimator_metadata = dict(config)
+    estimator_metadata = {**config, "execution": execution}
     with threadpool_limits(limits=min(workers, 2)):
         if refit_final:
             with measure("refit_final"):
