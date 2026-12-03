@@ -104,6 +104,7 @@ class AnnualChipDataset:
         self.cache_years = int(cache_years)
         self._sources: dict[int, rasterio.io.DatasetReader] = {}
         self._distance: OrderedDict[int, np.ndarray] = OrderedDict()
+        self._normalization = None
         for row in self.rows:
             years = chip_years(row.anchor_year, history)
             assert_chip_dates(row.anchor_year, years)
@@ -119,6 +120,13 @@ class AnnualChipDataset:
             source.close()
         self._sources.clear()
         self._distance.clear()
+
+    def set_normalization(self, stats):
+        mean = np.asarray(stats["mean"], dtype=np.float32)
+        std = np.asarray(stats["std"], dtype=np.float32)
+        if mean.shape != (self.CHANNELS_PER_YEAR - 1,) or std.shape != mean.shape or np.any(std <= 0):
+            raise ValueError("normalization statistics do not match the chip channels")
+        self._normalization = (mean, std)
 
     def __getstate__(self):
         state = self.__dict__.copy()
@@ -164,6 +172,10 @@ class AnnualChipDataset:
         channels[~np.isfinite(channels)] = 0
         channels[:-1, ~valid] = 0
         channels[-1] = valid.astype(np.float32)
+        if self._normalization is not None:
+            mean, std = self._normalization
+            channels[:-1] = (channels[:-1] - mean[:, None, None]) / std[:, None, None]
+            channels[:-1, ~valid] = 0
         return channels.astype(np.float32, copy=False)
 
     def _distance_to_built(self, year, source):
