@@ -80,6 +80,7 @@ from forecast_model import (
     select_forest,
     shared_block_size,
 )
+from forecast_uncertainty import pooled_intervals
 from gee_pipeline import EarthEngineSetupError
 from performance import StageRecorder, _active, measure, timed
 from run_metadata import _sha256
@@ -159,20 +160,22 @@ def _train_samples(root, profile, inside, geometry, roads, sample_target, spacin
 
 @timed("evaluate")
 def _evaluate(root, profile, inside, geometry, roads, models, calibration, dates, *,
-              negative_fraction=1., extra_features=False):
+              block_size, negative_fraction=1., extra_features=False):
     cohorts, summary, details = [], [], {"gain_lift": [], "reliability": [], "toa_fallback": []}
     pooled = {name: [] for name in models}
-    pooled_truth, pooled_weights = [], []
+    pooled_truth, pooled_weights, pooled_xy = [], [], []
     feature_options = {"extra_features": True} if extra_features else {}
     for anchor, end in TEST:
         label = f"{anchor}->{end}"
-        x, _, pixels, toa, dates[str(anchor)] = anchor_predictors(root, anchor, profile, inside, geometry, roads.get(anchor), **feature_options)
+        x, xy, pixels, toa, dates[str(anchor)] = anchor_predictors(root, anchor, profile, inside, geometry, roads.get(anchor), **feature_options)
         observed, labels, endpoint_toa = labeled_outcomes(root, end, pixels)
         y = labels[observed]
         fallback = (toa | endpoint_toa)[observed]
         record = {"cohort": label, "standing_forest_pixels": len(labels), "observed_endpoint_pixels": len(y), "models": {}}
         selected, weights = evaluation_sample(y, fallback, negative_fraction, SEED + anchor)
-        x = x[np.flatnonzero(observed)[selected]]
+        chosen = np.flatnonzero(observed)[selected]
+        x = x[chosen]
+        pooled_xy.append(xy[chosen])
         x[:, FEATURES.index("horizon_years")] = 3
         y, fallback = y[selected], fallback[selected]
         pooled_truth.append(y)
@@ -196,14 +199,21 @@ def _evaluate(root, profile, inside, geometry, roads, models, calibration, dates
     pooled_scores = {}
     truth = np.concatenate(pooled_truth)
     weights = np.concatenate(pooled_weights) if pooled_weights else None
-    for name, scores in pooled.items():
-        metrics = model_metrics(truth, np.concatenate(scores), curves=name in calibration, weights=weights)
+    pooled_predictions = {name: np.concatenate(scores) for name, scores in pooled.items()}
+    for name, scores in pooled_predictions.items():
+        metrics = model_metrics(truth, scores, curves=name in calibration, weights=weights)
         pooled_scores[name] = metrics
         summary.append(_metrics_row("pooled_pixel_periods", name, metrics, name in calibration))
         for curve in ("gain_lift", "reliability"):
             details[curve].extend({"cohort": "pooled_pixel_periods", "model": name, **row}
                                   for row in metrics.get(curve, []))
-    return cohorts, pooled_scores, summary, details
+    with measure("test_intervals"):
+        uncertainty, draws = pooled_intervals(truth, np.concatenate(pooled_xy), pooled_predictions, block_size, weights)
+    for row in summary:
+        if row["cohort"] == "pooled_pixel_periods":
+            for key, value in uncertainty["models"].get(row["model"], {}).items():
+                row[f"{key}_ci95_low"], row[f"{key}_ci95_high"] = value
+    return cohorts, pooled_scores, summary, details, uncertainty, draws
 
 
 def _metrics_row(cohort, model, metrics, calibrated):
@@ -469,8 +479,9 @@ def run_forecast(inputs: Path, output: Path, *, sample_target=5000, spacing=30.,
             sensitivity = ([{"block_m": size, "status": "skipped"} for size in (1000, 2000, 5000)]
                            if skip_block_sensitivity else block_sensitivity(training, params, n_jobs=workers,
                                                                           selection_block=block_size, selection_oof=main_oof))
-        cohorts, pooled, summary, details = _evaluate(inputs, profile, inside, geometry, roads, models, calibrators, dates,
-                                                       negative_fraction=eval_negative_fraction, extra_features=extra_features)
+        cohorts, pooled, summary, details, uncertainty, _test_draws = _evaluate(
+            inputs, profile, inside, geometry, roads, models, calibrators, dates,
+            negative_fraction=eval_negative_fraction, extra_features=extra_features, block_size=block_size)
 
     input_files = [inputs / "forecast_inputs.json", inputs / "aoi_boundaries.geojson",
                    *(annual_path(inputs, y) for y in YEARS)]
@@ -503,7 +514,7 @@ def run_forecast(inputs: Path, output: Path, *, sample_target=5000, spacing=30.,
                                + " Pooled values count pixel-periods, including repeated places.",
               "training_cohorts": counts, "training_duplicates": duplicate_report, "feature_periods": dates, "variogram": variogram,
               "spatial_cv": spatial_cv, "cohorts": cohorts,
-              "pooled": pooled, "block_size_sensitivity": sensitivity, **details,
+              "pooled": pooled, "test_uncertainty": uncertainty, "block_size_sensitivity": sensitivity, **details,
               "comparisons_unavailable": [] if roads else ["d_road_only", "without_d_road"],
               "driver_importance": {name: float(value) for name, value in zip(names, primary.feature_importances_, strict=True)}}
     if experiments:
