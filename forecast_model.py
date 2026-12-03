@@ -128,8 +128,8 @@ def residual_block_size(data):
                       "estimated_range_m": estimated, "sill": sill, "lags": bins}
 
 
-def forest(params):
-    return RandomForestClassifier(**params, random_state=SEED, n_jobs=2)
+def forest(params, *, n_jobs=2):
+    return RandomForestClassifier(**params, random_state=SEED, n_jobs=n_jobs)
 
 
 def crossfit(estimator, data, folds, columns=None):
@@ -151,14 +151,14 @@ def crossfit(estimator, data, folds, columns=None):
     return keep, votes[keep] / counts[keep], scores
 
 
-def select_forest(data, block_size):
+def select_forest(data, block_size, *, n_jobs=2):
     """Tune on training cohorts only, with equal weight on PR and top-10 capture."""
     folds = buffered_folds(data, block_size)
     if len(folds) < 2:
         raise ValueError("Forecast training needs at least two usable buffered spatial folds.")
     results = []
     for params in CANDIDATES:
-        keep, p, scores = crossfit(forest(params), data, folds)
+        keep, p, scores = crossfit(forest(params, n_jobs=n_jobs), data, folds)
         metrics = model_metrics(data.y[keep], p)
         pr = float(np.mean([row["pr_auc"] for row in scores]))
         capture = float(np.mean([row["top_10_capture"] for row in scores]))
@@ -181,8 +181,8 @@ class Calibration:
         return expit(self.intercept + self.coefficient * logit(np.clip(p, 1e-6, 1 - 1e-6)) + self.offset)
 
 
-def calibrate(data, block_size, params, area_prevalence):
-    keep, p, _ = crossfit(forest(params), data, buffered_folds(data, block_size))
+def calibrate(data, block_size, params, area_prevalence, *, n_jobs=2):
+    keep, p, _ = crossfit(forest(params, n_jobs=n_jobs), data, buffered_folds(data, block_size))
     focus = data.horizon[keep] == 3
     labels, raw = data.y[keep][focus], p[focus]
     if np.unique(labels).size != 2 or not 0 < area_prevalence < 1:
@@ -212,21 +212,21 @@ def bootstrap_intervals(y, p, groups, iterations=200):
     return {"replicates": len(estimates), **dict(zip(("pr_auc", "roc_auc", "top_10_capture"), intervals.tolist(), strict=True))}
 
 
-def block_sensitivity(data, params):
+def block_sensitivity(data, params, *, n_jobs=2):
     rows = []
     for size in (1000, 2000, 5000):
         folds = buffered_folds(data, size)
         if not folds:
             rows.append({"block_m": size, "status": "insufficient_buffered_blocks"})
             continue
-        keep, p, _ = crossfit(forest(params), data, folds)
+        keep, p, _ = crossfit(forest(params, n_jobs=n_jobs), data, folds)
         y = data.y[keep]
         rows.append({"block_m": size, "status": "ok", "folds": len(folds), "metrics": model_metrics(y, p),
                      "cluster_bootstrap_ci95": bootstrap_intervals(y, p, block_ids(data.xy[keep], size))})
     return rows
 
 
-def fit_benchmarks(data, names, params):
+def fit_benchmarks(data, names, params, *, n_jobs=2):
     """Refit all comparisons on precisely the training cohorts used by the RF."""
     all_columns = list(range(len(names)))
     definitions = {
@@ -238,7 +238,7 @@ def fit_benchmarks(data, names, params):
             definitions[feature + "_only"] = (make_pipeline(StandardScaler(), LogisticRegression(max_iter=400)), [names.index(feature)])
     for feature in ("d_road", "d_edge", "d_built", "d_boundary", "slope", "hist_loss_rate"):
         if feature in names:
-            definitions["without_" + feature] = (forest(params), [i for i, name in enumerate(names) if name != feature])
+            definitions["without_" + feature] = (forest(params, n_jobs=n_jobs), [i for i, name in enumerate(names) if name != feature])
     return {name: (model.fit(data.x[:, columns], data.y), columns) for name, (model, columns) in definitions.items()}
 
 

@@ -203,10 +203,18 @@ def _write_raster(path, profile, bands, descriptions, provenance, cache_key):
                            CACHE_KEY=cache_key, DISCLAIMER=DISCLAIMER)
 
 
-def run_forecast(inputs: Path, output: Path, *, sample_target=5000, spacing=30., road_history=None, patrol_roads=None):
+def run_forecast(inputs: Path, output: Path, *, sample_target=5000, spacing=30., road_history=None,
+                 patrol_roads=None, n_jobs=-1):
     """Read local forecast inputs and write a completion manifest last."""
     if not 2 <= sample_target <= 20_000 or not np.isfinite(spacing) or spacing < 10:
         raise ValueError("Use 2–20,000 samples per cohort and a minimum spacing of at least 10 m.")
+    if n_jobs != -1 and n_jobs < 1:
+        raise ValueError("Use --n-jobs -1 for automatic selection, or a positive number.")
+    cores = joblib.cpu_count()
+    # Small fits spend more time dispatching work than growing trees at higher worker counts.
+    automatic = min(2 if sample_target <= 1000 else 4, max(1, cores - 1))
+    workers = automatic if n_jobs == -1 else min(n_jobs, cores)
+    LOGGER.info("Random Forest workers: %s", workers)
     if (output / MANIFEST).exists():
         raise ValueError(f"Forecast output already exists at {output}. Choose a new output folder.")
     output.mkdir(parents=True, exist_ok=True)
@@ -227,20 +235,20 @@ def run_forecast(inputs: Path, output: Path, *, sample_target=5000, spacing=30.,
     three_rows = [row for row in counts if row["horizon"] == 3]
     area_rate = sum(row["positives"] for row in three_rows) / max(1, sum(row["observed"] for row in three_rows))
     block_size, variogram = residual_block_size(training)
-    with threadpool_limits(limits=2):
+    with threadpool_limits(limits=min(workers, 2)):
         with measure("select_forest"):
-            params, cv = select_forest(training, block_size)
-            three_params, three_cv = select_forest(three, block_size)
+            params, cv = select_forest(training, block_size, n_jobs=workers)
+            three_params, three_cv = select_forest(three, block_size, n_jobs=workers)
         with measure("calibrate"):
-            calibrators = {MAIN: calibrate(training, block_size, params, area_rate),
-                           THREE: calibrate(three, block_size, three_params, area_rate)}
+            calibrators = {MAIN: calibrate(training, block_size, params, area_rate, n_jobs=workers),
+                           THREE: calibrate(three, block_size, three_params, area_rate, n_jobs=workers)}
         with measure("fit_primary"):
-            models = {MAIN: (forest(params).fit(training.x, training.y), None),
-                      THREE: (forest(three_params).fit(three.x, three.y), None)}
+            models = {MAIN: (forest(params, n_jobs=workers).fit(training.x, training.y), None),
+                      THREE: (forest(three_params, n_jobs=workers).fit(three.x, three.y), None)}
         with measure("fit_benchmarks"):
-            models.update(fit_benchmarks(training, names, params))
+            models.update(fit_benchmarks(training, names, params, n_jobs=workers))
         with measure("block_sensitivity"):
-            sensitivity = block_sensitivity(training, params)
+            sensitivity = block_sensitivity(training, params, n_jobs=workers)
         cohorts, pooled, summary, details = _evaluate(inputs, profile, inside, geometry, roads, models, calibrators, dates)
         with measure("forecast_inference"):
             x, _, pixels, _, dates["2026"] = anchor_predictors(inputs, 2026, profile, inside, geometry, roads.get(2026))
@@ -345,6 +353,7 @@ def main():
     parser.add_argument("--official-esz", type=Path, help="Official ESZ GeoJSON for a live download.")
     parser.add_argument("--road-history", type=Path, help="Opt in to dated OSM predictors via a snapshot manifest.")
     parser.add_argument("--patrol-roads", type=Path, help="Road layer for patrol distances only.")
+    parser.add_argument("--n-jobs", type=int, default=-1, help="Random Forest workers (-1 chooses a capped automatic value).")
     args = parser.parse_args()
     logging.basicConfig(level=logging.INFO, format="%(levelname)s %(message)s")
     if args.output.exists() and any(args.output.iterdir()):
@@ -369,7 +378,7 @@ def main():
                     generate_demo(inputs)
                     roads = roads or inputs / "demo_road_history.json"
             report, manifest = run_forecast(inputs, args.output, sample_target=args.samples, spacing=args.spacing_m,
-                                            road_history=roads, patrol_roads=args.patrol_roads)
+                                            road_history=roads, patrol_roads=args.patrol_roads, n_jobs=args.n_jobs)
     except (EarthEngineSetupError, OSError, ValueError) as exc:
         parser.error(str(exc))
     finally:
