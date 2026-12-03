@@ -243,3 +243,64 @@ def test_early_toa_export_adds_optional_band_provenance_without_network():
     band_flags.rename.assert_called_once_with(list(BAND_TOA))
     assert counts == {"sr_scenes": 1, "matched_toa_scenes": 2}
     assert annual_bands(include_band_toa=True)[-len(BAND_TOA):] == BAND_TOA
+
+def test_halving_matches_exhaustive_on_prespecified_synthetic_seeds():
+    from forecast_model import Samples, select_forest
+
+    for seed in (42, 91):
+        rng = np.random.default_rng(seed)
+        x = rng.normal(size=(240, 3)).astype("float32")
+        xy = rng.uniform(0, 2000, (len(x), 2))
+        y = (x[:, 0] + .15 * x[:, 1] > 0).astype("uint8")
+        data = Samples(x, y, xy, np.full(len(x), 3))
+        exhaustive, full = select_forest(data, 500, select_trees=12, n_jobs=1)
+        winner, shortlisted = select_forest(data, 500, select_trees=12, n_jobs=1, halving=True)
+        assert len(shortlisted) == 2 and len(shortlisted[0]["halving_screen"]) == 4
+        matched = next(row for row in full if row["params"] == winner)
+        assert winner == exhaustive
+        assert matched["objective"] == next(row["objective"] for row in shortlisted if row["params"] == winner)
+
+
+def test_calibration_uses_sampled_prevalence_with_three_negatives_per_positive():
+    from forecast_experiments import calibration_cv
+    from forecast_model import Samples, calibrate
+
+    y = np.tile([1, 0, 0, 0], 12)
+    xy = np.column_stack((np.repeat(np.arange(12) * 600., 4), np.zeros(len(y))))
+    data = Samples(np.zeros((len(y), 2)), y, xy, np.full(len(y), 3), np.full(len(y), 2017))
+    raw = np.full(len(y), .25)
+    keep = np.ones(len(y), dtype=bool)
+    area_rate = .05
+    calibration = calibrate(data, 500, {}, area_rate, oof=(keep, raw))
+    assert calibration.sampled_prevalence == .25
+    np.testing.assert_allclose(calibration.apply(raw), area_rate, atol=.001)
+    study = calibration_cv(data, (keep, raw), 500, area_rate)
+    assert study["status"] == "ok"
+    for method in study["methods"].values():
+        assert method["brier_mean"] == pytest.approx(area_rate * (1 - area_rate), abs=.001)
+
+
+def test_dashboard_reads_skipped_stages_and_preserves_refit_disclaimer(completed_demo, tmp_path, monkeypatch):
+    import json
+    from shutil import copyfile
+
+    _, source, report, manifest = completed_demo
+    output = tmp_path / "existing_run"
+    (output / "model").mkdir(parents=True)
+    for name in ("forecast_3yr_2026_2029.tif", "forecast_3yr_uncertainty.tif", "forecast_patrol_zones.geojson"):
+        copyfile(source / name, output / name)
+    execution = {**report["execution"], "benchmarks": "skipped", "ablations": "skipped",
+                 "block_sensitivity": "skipped", "forecast_model": "refit_through_2026"}
+    (output / "forecast_manifest.json").write_text(json.dumps({**manifest, "stats": {
+        **manifest["stats"], "execution": execution}}), encoding="utf-8")
+    (output / "model/forecast_evaluation.json").write_text(json.dumps({**report, "execution": execution}),
+                                                         encoding="utf-8")
+    monkeypatch.setenv("BANNERGHATTA_FORECAST_DIR", str(output))
+    app = AppTest.from_file(str(Path(__file__).resolve().parents[1] / "app.py")).run(timeout=60)
+    assert not app.exception and not app.error
+    assert any("Data source" == value.value for value in app.tabs[1].subheader)
+    assert any("Held-out scores and driver importance use the separate model" in value.value
+               for value in app.tabs[0].caption)
+    assert {item.value for item in app.tabs[1].info} >= {
+        "Benchmark models were skipped for this run.", "Feature ablations were skipped for this run.",
+        "Block sensitivity was skipped for this run."}
