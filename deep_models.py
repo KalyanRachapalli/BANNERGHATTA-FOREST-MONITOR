@@ -65,6 +65,43 @@ def augment_chip(image: np.ndarray, rng: np.random.Generator | None = None) -> n
     return result
 
 
+def tiled_inference(predictor, image: np.ndarray, *, tile_size: int = 128, overlap: int = 32) -> np.ndarray:
+    """Blend dense CHW predictions from overlapping tiles into one H×W map.
+
+    ``predictor`` receives a float32 ``(1,C,tile,tile)`` array and returns a
+    ``(tile,tile)`` or ``(1,tile,tile)`` score array. A floored Hann window
+    avoids zero-weight edges while reducing tile seams.
+    """
+    image = np.asarray(image, dtype=np.float32)
+    if image.ndim != 3 or tile_size < 2 or not 0 <= overlap < tile_size:
+        raise ValueError("image must be CHW; tile_size >= 2 and 0 <= overlap < tile_size")
+    _, height, width = image.shape
+    stride = tile_size - overlap
+    rows = list(range(0, max(height - tile_size, 0) + 1, stride))
+    cols = list(range(0, max(width - tile_size, 0) + 1, stride))
+    if not rows or rows[-1] + tile_size < height:
+        rows.append(max(0, height - tile_size))
+    if not cols or cols[-1] + tile_size < width:
+        cols.append(max(0, width - tile_size))
+    one = np.hanning(tile_size).astype(np.float32)
+    weight = np.maximum(np.outer(one, one), 1e-3)
+    total = np.zeros((height, width), dtype=np.float64)
+    weights = np.zeros((height, width), dtype=np.float64)
+    for top in rows:
+        for left in cols:
+            tile = image[:, top:min(top + tile_size, height), left:min(left + tile_size, width)]
+            pad_h, pad_w = tile_size - tile.shape[1], tile_size - tile.shape[2]
+            tile = np.pad(tile, ((0, 0), (0, pad_h), (0, pad_w)), mode="edge")
+            scores = np.asarray(predictor(tile[None]), dtype=np.float32).squeeze()
+            if scores.shape != (tile_size, tile_size):
+                raise ValueError("predictor must return one dense tile of scores")
+            actual_h, actual_w = min(tile_size, height - top), min(tile_size, width - left)
+            local_weight = weight[:actual_h, :actual_w]
+            total[top:top + actual_h, left:left + actual_w] += scores[:actual_h, :actual_w] * local_weight
+            weights[top:top + actual_h, left:left + actual_w] += local_weight
+    return (total / np.maximum(weights, 1e-12)).astype(np.float32)
+
+
 def build_model(name: str, *, channels: int = 26, temporal_steps: int = 5,
                 tabular_features: int = 0, width: int = 16):
     """Create one small architecture; all returned parameters are trainable."""

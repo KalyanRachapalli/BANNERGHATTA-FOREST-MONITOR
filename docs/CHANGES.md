@@ -47,3 +47,16 @@ python forecast_pipeline.py --mode synthetic --output .cache/forecast-fast --sam
 The existing `--n-jobs` flag controls tree fits and inference. Candidate-fold tasks share a bounded worker pool whose individual forests and native math run serially when the pool has multiple workers. The timing file is written before the CLI publishes the completion manifest. Manifest execution settings record the options and skipped stages. All existing output filenames and the manifest schema identifier are retained.
 
 The evaluation JSON and CSV include pooled spatial-block confidence intervals. The existing horizon comparison files report paired MAIN-minus-THREE intervals for PR-AUC and top-10% capture. The Accuracy tab displays training provenance, the label rule, class ratio and predictors. Held-out metrics always relate to the clean evaluation models. An optional refit through 2026 has no held-out metrics.
+
+## Optional image-model foundation (not connected to the run path)
+
+| New module or file | Default | Effect |
+|---|---|---|
+| `forecast_chips.py` | Not called by existing CLI/app | Lazy raster chip reads, Jan–Apr date assertion for each anchor, validity masks, train-index normalization, 2016 history padding, and helpers to add chip radius to spatial purges. |
+| `deep_models.py` | Not called by existing CLI/app | Lazy optional PyTorch builders for `cnn`, `unet`, `temporal`, and `fusion`; bounded trainer; masked BCE; aspect-excluding augmentation; overlap blended dense tiling. |
+| `forecast_embeddings.py` | Not called by existing CLI/app | Optional PCA fit on training embeddings only, capped at 16 components. Does not acquire data. |
+| `requirements-deep.txt`, `environment-deep.yml` | Separate optional install | Add PyTorch; base requirements remain unchanged. |
+| `docs/MODEL_SOURCES.md` | Documentation only | Records license/input review and states pretrained sources were not downloaded or run. |
+| `docs/deep_model_comparison.md` | Documentation only | Records all model scores as NOT RUN and the remaining integration work. No new flags were added because no deep model is currently connected to evaluation or forecast output. |
+
+This change does not alter the default Random Forest model, forecast output filenames, manifest schema, or labels. The base environment and synthetic mode do not import PyTorch. No architecture, image model, pretrained weight, GPU path, historical susceptibility replacement, deep ensemble, TEST comparison or model-map output has been run or selected. Do not treat the builder modules as an end-to-end deep forecasting feature until `deep_model_comparison.md`'s integration work is complete.
