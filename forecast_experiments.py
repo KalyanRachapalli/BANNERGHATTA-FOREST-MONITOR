@@ -169,12 +169,12 @@ def calibration_cv(data, oof, block_size, area_rate):
                                "brier_std": float(np.std([v["brier"] for v in values]))} for name, values in rows.items()}}
 
 
-def score_variant(data, params, block_size, workers, *, folds=None):
+def score_variant(data, params, block_size, workers, *, folds=None, weights=None):
     started = perf_counter()
     splits = buffered_folds(data, block_size) if folds is None else folds
     if len(splits) < 2:
         return {"status": "insufficient_spatial_folds", "seconds": perf_counter() - started}
-    _, _, rows = crossfit(forest(params, n_jobs=1), data, splits, fold_jobs=workers)
+    _, _, rows = crossfit(forest(params, n_jobs=1), data, splits, fold_jobs=workers, weights=weights)
     return {"status": "ok", **objective_summary(rows), "seconds": perf_counter() - started}
 
 
@@ -189,3 +189,28 @@ def compare_features(data, names, groups, params, block_size, workers):
         selected = Samples(data.x[:, columns], data.y, data.xy, data.horizon, data.anchor)
         results[name] = score_variant(selected, params, block_size, workers, folds=splits)
     return results
+
+
+def compare_toa(data, params, block_size, workers):
+    splits = buffered_folds(data, block_size)
+    def score(rows, **kwargs):
+        return score_variant(rows, params, block_size, workers, **kwargs)
+    observed = np.isfinite(data.toa[:, 1:]).all()
+    dropped, matched = [], []
+    for train, valid in splits:
+        keep = train[~data.toa[train, 0].astype(bool)]
+        if np.unique(data.y[keep]).size == 2:
+            dropped.append((keep, valid))
+            matched.append((train, valid))
+    endpoint = data.anchor + data.horizon
+    weights = np.exp2((endpoint.astype(float) - 2021) / 2)
+    per_band = {"status": "band_flags_missing"}
+    if observed:
+        augmented = Samples(np.column_stack((data.x, data.toa[:, 1:])), data.y, data.xy, data.horizon, data.anchor)
+        per_band = score(augmented, folds=splits)
+    drop = score(data, folds=dropped)
+    if len(dropped) != len(splits):
+        drop["matched_control"] = score(data, folds=matched)
+    return {"control": score(data, folds=splits), "per_band_flags": per_band, "drop_toa": drop,
+            "recency_weighted": score(data, folds=splits, weights=weights),
+            "recency_half_life_years": 2, "toa_rows": int(data.toa[:, 0].sum())}

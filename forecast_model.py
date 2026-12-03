@@ -43,10 +43,12 @@ class Samples:
     xy: np.ndarray
     horizon: np.ndarray
     anchor: np.ndarray | None = None
+    toa: np.ndarray | None = None
 
     def subset(self, mask):
         return Samples(self.x[mask], self.y[mask], self.xy[mask], self.horizon[mask],
-                       None if self.anchor is None else self.anchor[mask])
+                       None if self.anchor is None else self.anchor[mask],
+                       None if self.toa is None else self.toa[mask])
 
 
 def model_metrics(y, p, *, curves=False, weights=None):
@@ -197,11 +199,12 @@ def forest(params, *, n_jobs=2):
     return RandomForestClassifier(**params, random_state=SEED, n_jobs=n_jobs)
 
 
-def _fold_predict(estimator, x, y, train, valid, serial_trees=False):
+def _fold_predict(estimator, x, y, train, valid, serial_trees=False, weights=None):
     fitted = clone(estimator)
     if serial_trees and isinstance(fitted, RandomForestClassifier):
         fitted.set_params(n_jobs=1)
-    fitted.fit(x[train], y[train])
+    fit_options = {} if weights is None else {"sample_weight": weights[train]}
+    fitted.fit(x[train], y[train], **fit_options)
     return fitted.predict_proba(x[valid])[:, 1]
 
 
@@ -218,22 +221,22 @@ def _fold_scores(y, folds, probabilities):
     return keep, votes[keep] / counts[keep], scores
 
 
-def _candidate_predictions(estimators, data, folds, *, fold_jobs):
+def _candidate_predictions(estimators, data, folds, *, fold_jobs, weights=None):
     if fold_jobs == 1:
-        return [_fold_predict(model, data.x, data.y, train, valid)
+        return [_fold_predict(model, data.x, data.y, train, valid, weights=weights)
                 for model in estimators for train, valid in folds]
     # Keep tree and native-library work serial inside each independent fit.
     with threadpool_limits(limits=1):
         return Parallel(n_jobs=fold_jobs, prefer="threads", batch_size=1)(
-            delayed(_fold_predict)(model, data.x, data.y, train, valid, serial_trees=True)
+            delayed(_fold_predict)(model, data.x, data.y, train, valid, serial_trees=True, weights=weights)
             for model in estimators for train, valid in folds
         )
 
 
-def crossfit(estimator, data, folds, columns=None, *, fold_jobs=1):
+def crossfit(estimator, data, folds, columns=None, *, fold_jobs=1, weights=None):
     """Return training scores in fold order, regardless of completion order."""
     subset = data if columns is None else Samples(data.x[:, columns], data.y, data.xy, data.horizon)
-    probabilities = _candidate_predictions([estimator], subset, folds, fold_jobs=fold_jobs)
+    probabilities = _candidate_predictions([estimator], subset, folds, fold_jobs=fold_jobs, weights=weights)
     return _fold_scores(data.y, folds, probabilities)
 
 

@@ -26,6 +26,7 @@ from atomic_io import atomic_path
 from config import PipelineSettings
 from feature_policy import assert_forecast_cohorts
 from forecast_data import (
+    BAND_TOA,
     NODATA,
     SCHEMA,
     YEARS,
@@ -38,6 +39,7 @@ from forecast_data import (
 from forecast_experiments import (
     calibration_cv,
     compare_features,
+    compare_toa,
     drop_cohort_duplicates,
     duplicate_counts,
     temporal_cv,
@@ -99,20 +101,29 @@ def _write_csv(path, rows):
 @timed("train_samples")
 def _train_samples(root, profile, inside, geometry, roads, sample_target, spacing, *,
                    persistence=False, built_prob_threshold=None, extra_features=False, neg_ratio=1,
-                   cohorts=TRAIN, outcome_cutoff=2021):
+                   cohorts=TRAIN, outcome_cutoff=2021, toa_diagnostics=False):
     if any(end > outcome_cutoff for _, end in cohorts):
         raise ValueError("Sample outcomes must not extend beyond their explicit training cutoff.")
-    arrays, counts, dates = [], [], {}
+    arrays, counts, dates, toa_rows = [], [], {}, []
     feature_options = {"extra_features": True} if extra_features else {}
     by_anchor = {}
     for anchor, end in cohorts:
         by_anchor.setdefault(anchor, []).append(end)
     horizon_col = FEATURES.index("horizon_years")
     for anchor, endpoints in sorted(by_anchor.items()):
-        x, xy, pixels, _, dates[str(anchor)] = anchor_predictors(root, anchor, profile, inside, geometry, roads.get(anchor), **feature_options)
+        x, xy, pixels, anchor_toa, dates[str(anchor)] = anchor_predictors(root, anchor, profile, inside, geometry, roads.get(anchor), **feature_options)
+        if toa_diagnostics:
+            with rasterio.open(annual_path(root, anchor)) as annual:
+                desc = annual.descriptions
+                if all(band in desc for band in BAND_TOA):
+                    index = [desc.index(band) + 1 for band in BAND_TOA]
+                    band_flags = annual.read(index)[:, pixels[0], pixels[1]].T
+                    band_flags[band_flags == NODATA] = np.nan
+                else:
+                    band_flags = np.full((len(x), len(BAND_TOA)), np.nan, dtype="float32")
         for end in endpoints:
             label_counts = {}
-            eligible, endpoint_labels, _ = labeled_outcomes(
+            eligible, endpoint_labels, endpoint_toa = labeled_outcomes(
                 root, end, pixels, persistence=persistence, built_prob_threshold=built_prob_threshold,
                 outcome_cutoff=outcome_cutoff, diagnostics=label_counts if persistence or built_prob_threshold is not None else None,
             )
@@ -121,6 +132,9 @@ def _train_samples(root, profile, inside, geometry, roads, sample_target, spacin
             y = endpoint_labels[eligible]
             chosen = labelled[thin_sample(y, xy[eligible], sample_target, spacing, SEED + anchor * 10 + horizon,
                                           neg_ratio=neg_ratio)]
+            if toa_diagnostics:
+                any_toa = (anchor_toa | endpoint_toa)[chosen] | np.any(band_flags[chosen] == 1, axis=1)
+                toa_rows.append(np.column_stack((any_toa, band_flags[chosen])))
             sampled_positives = int(endpoint_labels[chosen].sum())
             if not len(chosen):
                 LOGGER.warning("Cohort %s to %s has no usable samples from both classes.", anchor, end)
@@ -137,7 +151,8 @@ def _train_samples(root, profile, inside, geometry, roads, sample_target, spacin
                                    np.full(len(chosen), anchor, dtype="uint16")))
     if not sum(row["sampled"] for row in counts):
         raise ValueError("No training cohorts contain both observed forest-to-built events and negatives.")
-    return Samples(*(np.concatenate([getattr(data, name) for data in arrays]) for name in ("x", "y", "xy", "horizon", "anchor"))), counts, dates
+    columns = (np.concatenate([getattr(data, name) for data in arrays]) for name in ("x", "y", "xy", "horizon", "anchor"))
+    return Samples(*columns, toa=np.concatenate(toa_rows) if toa_diagnostics else None), counts, dates
 
 
 @timed("evaluate")
@@ -292,7 +307,7 @@ def run_forecast(inputs: Path, output: Path, *, sample_target=5000, spacing=30.,
                  persistence=False, built_prob_threshold=None, extra_features=False, neg_ratio=1, ensemble=False,
                  refit_final=False, halving=False, ablation_trees=None, skip_ablations=False,
                  temporal_study=False, cross_cohort_spacing=False, wide_search=False, tuned_hgb=False,
-                 calibration_study=False, feature_study=False, _publish_manifest=True):
+                 calibration_study=False, feature_study=False, toa_study=False, _publish_manifest=True):
     """Read local forecast inputs and write a completion manifest last."""
     _validate_options(sample_target, spacing, neg_ratio, built_prob_threshold, eval_negative_fraction,
                       select_trees, select_fraction, fast, n_jobs, ablation_trees)
@@ -306,7 +321,7 @@ def run_forecast(inputs: Path, output: Path, *, sample_target=5000, spacing=30.,
     cv_workers = min(6, max(1, cores - 1)) if n_jobs == -1 else workers
     skip_benchmarks = skip_benchmarks or fast
     skip_block_sensitivity = skip_block_sensitivity or fast
-    execution = {"n_jobs": workers, "requested_n_jobs": n_jobs, "cv_workers": cv_workers, "halving": halving or wide_search, "wide_search": wide_search, "tuned_hgb": tuned_hgb, "calibration_study": calibration_study, "feature_study": feature_study, "temporal_cv": temporal_study, "cross_cohort_spacing": cross_cohort_spacing,
+    execution = {"n_jobs": workers, "requested_n_jobs": n_jobs, "cv_workers": cv_workers, "halving": halving or wide_search, "wide_search": wide_search, "tuned_hgb": tuned_hgb, "calibration_study": calibration_study, "feature_study": feature_study, "toa_study": toa_study, "temporal_cv": temporal_study, "cross_cohort_spacing": cross_cohort_spacing,
                  "training_label_rule": {"endpoint": "built_probability" if built_prob_threshold is not None else "argmax",
                                          "threshold": built_prob_threshold, "require_persistence": persistence},
                  "test_label_rule": "argmax_endpoint", "fast": fast, "select_trees": select_trees, "select_fraction": select_fraction,
@@ -337,7 +352,7 @@ def run_forecast(inputs: Path, output: Path, *, sample_target=5000, spacing=30.,
                               neg_ratio=neg_ratio, **options)
 
     training, counts, dates = train_samples(persistence=persistence, built_prob_threshold=built_prob_threshold,
-                                           extra_features=extra_features)
+                                           extra_features=extra_features, toa_diagnostics=toa_study)
     duplicate_report = {"before": duplicate_counts(training)}
     unfiltered_training = training
     if cross_cohort_spacing:
@@ -393,6 +408,9 @@ def run_forecast(inputs: Path, output: Path, *, sample_target=5000, spacing=30.,
                           "ndvi_trend": EXTRA_FEATURES[6:8], "anchor_toa": EXTRA_FEATURES[8:]}
                 experiments["features"] = compare_features(
                     feature_data, feature_names, groups, params, block_size, cv_workers)
+        if toa_study:
+            with measure("toa_study"):
+                experiments["toa"] = compare_toa(training, params, block_size, cv_workers)
         if wide_search:
             experiments["wide_search"] = {"seconds": selection_seconds}
         hgb_parameters = None
@@ -594,6 +612,7 @@ def main():
     parser.add_argument("--tuned-hgb", action="store_true", help="Tune HGB and stopping iteration on buffered TRAIN folds.")
     parser.add_argument("--calibration-study", action="store_true", help="Compare calibration methods on TRAIN OOF scores without changing forecast calibration.")
     parser.add_argument("--feature-study", action="store_true", help="Compare optional feature groups on TRAIN folds.")
+    parser.add_argument("--toa-study", action="store_true", help="Compare early reflectance source treatments on TRAIN only.")
     args = parser.parse_args()
     logging.basicConfig(level=logging.INFO, format="%(levelname)s %(message)s")
     if args.output.exists() and any(args.output.iterdir()):
@@ -620,9 +639,9 @@ def main():
                 if args.mode == "live":
                     acquire_live_inputs(inputs, PipelineSettings(gee_project_id=os.environ.get("GEE_PROJECT_ID", ""),
                                                                  official_esz_path=args.official_esz),
-                                        include_built_probability=args.built_prob_threshold is not None)
+                                        include_built_probability=args.built_prob_threshold is not None, include_band_toa=args.toa_study)
                 elif args.mode == "synthetic":
-                    generate_demo(inputs, include_built_probability=args.built_prob_threshold is not None)
+                    generate_demo(inputs, include_built_probability=args.built_prob_threshold is not None, include_band_toa=args.toa_study)
                     roads = roads or inputs / "demo_road_history.json"
             report, manifest = run_forecast(inputs, args.output, sample_target=args.samples, spacing=args.spacing_m,
                                             road_history=roads, patrol_roads=args.patrol_roads, n_jobs=args.n_jobs,
@@ -635,7 +654,7 @@ def main():
                                             ablation_trees=args.ablation_trees, skip_ablations=args.skip_ablations,
                                             temporal_study=args.temporal_cv, cross_cohort_spacing=args.cross_cohort_spacing, wide_search=args.wide_search,
                                             tuned_hgb=args.tuned_hgb, calibration_study=args.calibration_study,
-                                            feature_study=args.feature_study, _publish_manifest=False)
+                                            feature_study=args.feature_study, toa_study=args.toa_study, _publish_manifest=False)
         recorder.write(args.output)
         write_json(args.output / MANIFEST, manifest)
     except (EarthEngineSetupError, OSError, ValueError) as exc:

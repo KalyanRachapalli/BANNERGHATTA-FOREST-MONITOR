@@ -225,3 +225,21 @@ def test_negative_ratio_and_oof_odds_adjustment():
     assert calibration.sampled_prevalence == .25
     assert calibration.offset == pytest.approx(logit(.04) - logit(.25))
     np.testing.assert_allclose(calibration.apply(np.array([.25])), [.04], atol=2e-4)
+
+def test_early_toa_export_adds_optional_band_provenance_without_network():
+    from unittest.mock import MagicMock
+
+    from forecast_data import BAND_TOA, _export_year, annual_bands
+
+    ee = MagicMock()
+    collection = ee.ImageCollection.return_value.filterBounds.return_value.filterDate.return_value
+    collection.size.return_value.getInfo.return_value = 1
+    fallback_collection = collection.filter.return_value.linkCollection.return_value
+    fallback_collection.size.return_value.getInfo.return_value = 2
+
+    _, counts = _export_year(ee, object(), 2017, MagicMock(), include_band_toa=True)
+    sr_masks = collection.map.return_value.median.return_value.mask.return_value.unmask.return_value
+    band_flags = sr_masks.Not.return_value.And.return_value.updateMask.return_value
+    band_flags.rename.assert_called_once_with(list(BAND_TOA))
+    assert counts == {"sr_scenes": 1, "matched_toa_scenes": 2}
+    assert annual_bands(include_band_toa=True)[-len(BAND_TOA):] == BAND_TOA
