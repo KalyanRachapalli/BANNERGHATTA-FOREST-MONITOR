@@ -27,3 +27,23 @@ For a local smoke test using PowerShell:
 ```powershell
 python forecast_pipeline.py --mode synthetic --output .cache/forecast-fast --samples 600 --fast
 ```
+
+## New CLI options
+
+| Option | Default | Effect |
+|---|---|---|
+| `--halving` | Off | Screens four Random Forest candidates with a quarter of the selection rows and tree budget. Rescores the best two on the full requested budget. |
+| `--ablation-trees N` | Winning MAIN tree count | Overrides the number of trees in each feature-removal benchmark. It has no effect when the ablations are skipped. |
+| `--skip-ablations` | Off | Skips `without_*` comparisons and records the skipped stage. `--fast` and `--skip-benchmarks` also skip it. |
+| `--temporal-cv` | Off | Reports a forward TRAIN check with a full year between train outcomes and validation anchors, alongside buffered spatial CV. |
+| `--cross-cohort-spacing` | Off | Retains each exact sampled coordinate once in cohort order, preserves each retained cohort's requested class ratio and reports the effect. It changes training data. |
+| `--wide-search` | Off | Uses halving on 12 Random Forest configurations, including `max_samples`. It may select different models. |
+| `--tuned-hgb` | Off | Selects HGB parameters and boosting rounds on buffered TRAIN folds. The chosen HGB is used by the standalone benchmark and by `--ensemble` when enabled. |
+| `--calibration-study` | Off | Reports Platt, isotonic and Platt with anchor year on TRAIN out-of-fold predictions. The map continues to use Platt. |
+| `--feature-study` | Off | Reports matched TRAIN CV for base predictors, all extras and four feature group removals. Use the existing `--extra-features` separately to fit the map with those predictors. |
+| `--toa-study` | Off | Reports per-band TOA predictors, TRAIN-only exclusions and recency weights. Older bundles without per-band flags still support the exclusion and weighting comparisons. |
+| `--label-study` | Off | Compares argmax, persistence and built-probability thresholds 0.55, 0.70 and 0.85 in TRAIN. Older bundles without built probabilities can still compare argmax with persistence. |
+
+The existing `--n-jobs` flag controls tree fits and inference. Candidate-fold tasks share a bounded worker pool whose individual forests and native math run serially when the pool has multiple workers. The timing file is written before the CLI publishes the completion manifest. Manifest execution settings record the options and skipped stages. All existing output filenames and the manifest schema identifier are retained.
+
+The evaluation JSON and CSV include pooled spatial-block confidence intervals. The existing horizon comparison files report paired MAIN-minus-THREE intervals for PR-AUC and top-10% capture. The Accuracy tab displays training provenance, the label rule, class ratio and predictors. Held-out metrics always relate to the clean evaluation models. An optional refit through 2026 has no held-out metrics.
