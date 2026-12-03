@@ -1,0 +1,45 @@
+"""Golden synthetic regression captured before the improvement work."""
+
+import json
+from pathlib import Path
+
+import numpy as np
+import pytest
+import rasterio
+
+from forecast_data import generate_demo
+from forecast_pipeline import run_forecast
+
+FIXTURES = Path(__file__).parent / "fixtures"
+
+
+def check_numbers(actual, expected):
+    if isinstance(expected, dict):
+        for key, value in expected.items():
+            check_numbers(actual[key], value)
+    elif isinstance(expected, list):
+        for left, right in zip(actual, expected, strict=True):
+            check_numbers(left, right)
+    elif isinstance(expected, float):
+        assert actual == pytest.approx(expected, rel=1e-7, abs=1e-9)
+    else:
+        assert actual == expected
+
+
+def test_tiny_synthetic_matches_saved_forecast(tmp_path):
+    inputs = tmp_path / "inputs"
+    output = tmp_path / "run"
+    generate_demo(inputs)
+    report, _ = run_forecast(inputs, output, sample_target=100, n_jobs=1, select_trees=12,
+                             skip_benchmarks=True, skip_block_sensitivity=True,
+                             road_history=inputs / "demo_road_history.json")
+    expected = json.loads((FIXTURES / "forecast_golden.json").read_text(encoding="utf-8"))
+    for key in ("selected_parameters", "three_year_only_parameters"):
+        assert report[key] == expected[key]
+    check_numbers(report, expected)
+    with rasterio.open(output / "forecast_3yr_2026_2029.tif") as raster, np.load(
+        FIXTURES / "forecast_golden_raster.npz"
+    ) as reference:
+        forecast = raster.read()
+        assert np.array_equal(forecast == raster.nodata, reference["forecast"] == raster.nodata)
+        np.testing.assert_allclose(forecast, reference["forecast"], rtol=1e-6, atol=1e-6)
