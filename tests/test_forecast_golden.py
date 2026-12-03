@@ -66,3 +66,20 @@ def test_cli_publishes_timing_before_manifest(tmp_path, monkeypatch):
     monkeypatch.setattr(forecast_pipeline, "run_forecast", run)
     monkeypatch.setattr(forecast_pipeline, "write_json", check)
     assert forecast_pipeline.main() == 0
+
+@pytest.mark.parametrize("flag,value", [("--samples", "1"), ("--spacing-m", "nan"),
+                                        ("--neg-ratio", "0"), ("--n-jobs", "0")])
+def test_invalid_live_numeric_arguments_fail_without_acquisition(tmp_path, monkeypatch, capsys, flag, value):
+    import sys
+
+    import forecast_pipeline
+
+    def unexpected(*_args, **_kwargs):
+        pytest.fail("numeric validation must precede live acquisition")
+
+    monkeypatch.setattr(sys, "argv", ["forecast_pipeline.py", "--mode", "live", "--output", str(tmp_path), flag, value])
+    monkeypatch.setattr(forecast_pipeline, "acquire_live_inputs", unexpected)
+    with pytest.raises(SystemExit) as result:
+        forecast_pipeline.main()
+    assert result.value.code == 2
+    assert "error:" in capsys.readouterr().err

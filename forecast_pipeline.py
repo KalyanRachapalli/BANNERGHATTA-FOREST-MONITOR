@@ -251,12 +251,8 @@ def _sample_digest(training):
     return digest.hexdigest()
 
 
-def run_forecast(inputs: Path, output: Path, *, sample_target=5000, spacing=30., road_history=None,
-                 patrol_roads=None, n_jobs=-1, select_trees=None, select_fraction=1., fast=False,
-                 skip_benchmarks=False, skip_block_sensitivity=False, eval_negative_fraction=1.,
-                 persistence=False, built_prob_threshold=None, extra_features=False, neg_ratio=1, ensemble=False,
-                 refit_final=False, _publish_manifest=True):
-    """Read local forecast inputs and write a completion manifest last."""
+def _validate_options(sample_target, spacing, neg_ratio, built_prob_threshold, eval_negative_fraction,
+                      select_trees, select_fraction, fast, n_jobs):
     if neg_ratio < 1 or neg_ratio >= sample_target:
         raise ValueError("--neg-ratio must be positive and smaller than the sample target.")
     if not 2 <= sample_target <= 20_000 or not np.isfinite(spacing) or spacing < 10:
@@ -270,12 +266,23 @@ def run_forecast(inputs: Path, output: Path, *, sample_target=5000, spacing=30.,
     if not 0 < select_fraction <= 1:
         raise ValueError("--select-fraction must be in (0, 1].")
     if fast:
-        sample_target = min(sample_target, 600)
-        if neg_ratio >= sample_target:
+        if neg_ratio >= min(sample_target, 600):
             raise ValueError("--neg-ratio must be smaller than the fast sample target.")
-        select_trees = min(select_trees, 100) if select_trees else 75
     if n_jobs != -1 and n_jobs < 1:
         raise ValueError("Use --n-jobs -1 for automatic selection, or a positive number.")
+
+
+def run_forecast(inputs: Path, output: Path, *, sample_target=5000, spacing=30., road_history=None,
+                 patrol_roads=None, n_jobs=-1, select_trees=None, select_fraction=1., fast=False,
+                 skip_benchmarks=False, skip_block_sensitivity=False, eval_negative_fraction=1.,
+                 persistence=False, built_prob_threshold=None, extra_features=False, neg_ratio=1, ensemble=False,
+                 refit_final=False, _publish_manifest=True):
+    """Read local forecast inputs and write a completion manifest last."""
+    _validate_options(sample_target, spacing, neg_ratio, built_prob_threshold, eval_negative_fraction,
+                      select_trees, select_fraction, fast, n_jobs)
+    if fast:
+        sample_target = min(sample_target, 600)
+        select_trees = min(select_trees, 100) if select_trees else 75
     cores = joblib.cpu_count()
     # Small fits spend more time dispatching work than growing trees at higher worker counts.
     automatic = min(2 if sample_target <= 1000 else 4, max(1, cores - 1))
@@ -500,6 +507,11 @@ def main():
         parser.error("--inputs is only valid in precomputed mode.")
     if args.mode != "live" and args.official_esz:
         parser.error("--official-esz is valid only in live mode. Precomputed runs use their bundle boundary.")
+    try:
+        _validate_options(args.samples, args.spacing_m, args.neg_ratio, args.built_prob_threshold,
+                          args.eval_negative_fraction, args.select_trees, args.select_fraction, args.fast, args.n_jobs)
+    except ValueError as exc:
+        parser.error(str(exc))
     inputs = args.inputs or args.output / "inputs"
     roads = args.road_history
     recorder = StageRecorder()
