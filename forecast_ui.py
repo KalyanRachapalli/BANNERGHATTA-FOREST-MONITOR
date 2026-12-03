@@ -133,6 +133,9 @@ def _table_row(label, metrics):
 def _accuracy_tab(report):
     st.write("The model was fitted using only outcomes through 2021. Testing covers unseen 3-year periods "
              "2021–2024, 2022–2025, and 2023–2026. Shared locations may appear in multiple test periods.")
+    execution = report.get("execution", {})
+    if execution.get("fast"):
+        st.caption("Development run with reduced sample and tree counts.")
     pooled = report["pooled"][MAIN]
     a, b, c = st.columns(3)
     a.metric("Top-10% Area Capture Rate", _metric(pooled.get("top_area", {}).get("10", {}).get("capture"), ".1%"))
@@ -141,6 +144,8 @@ def _accuracy_tab(report):
     st.caption("Capture is the fraction of observed conversions found in the highest ranked 10% of evaluated forest area. Cards pool all three periods.")
     st.dataframe([_table_row(row["cohort"], row["models"][MAIN]) for row in report["cohorts"]], hide_index=True)
     with st.expander("Compare Models & Baselines"):
+        if execution.get("benchmarks") == "skipped":
+            st.info("Benchmark models were skipped for this run.")
         st.dataframe([_table_row(name, scores) for name, scores in report["pooled"].items()
                       if not name.startswith("without_")], hide_index=True)
         st.caption("The two Random Forest horizon models use calibrated probabilities. Other comparisons report raw scores.")
@@ -158,6 +163,8 @@ def _accuracy_tab(report):
                       if name.startswith("without_")], hide_index=True)
         st.dataframe(report["toa_fallback"], hide_index=True)
         st.write("Spatial block sensitivity with 95% block bootstrap intervals")
+        if execution.get("block_sensitivity") == "skipped":
+            st.info("Block sensitivity was skipped for this run.")
         st.dataframe([{"Block (m)": row["block_m"], "Status": row["status"],
                        "PR-AUC interval": str((row.get("cluster_bootstrap_ci95") or {}).get("pr_auc", "Unavailable"))}
                       for row in report["block_size_sensitivity"]], hide_index=True)

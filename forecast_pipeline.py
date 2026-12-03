@@ -208,7 +208,8 @@ def _write_raster(path, profile, bands, descriptions, provenance, cache_key):
 
 
 def run_forecast(inputs: Path, output: Path, *, sample_target=5000, spacing=30., road_history=None,
-                 patrol_roads=None, n_jobs=-1, select_trees=None, select_fraction=1., fast=False):
+                 patrol_roads=None, n_jobs=-1, select_trees=None, select_fraction=1., fast=False,
+                 skip_benchmarks=False, skip_block_sensitivity=False):
     """Read local forecast inputs and write a completion manifest last."""
     if not 2 <= sample_target <= 20_000 or not np.isfinite(spacing) or spacing < 10:
         raise ValueError("Use 2–20,000 samples per cohort and a minimum spacing of at least 10 m.")
@@ -225,6 +226,11 @@ def run_forecast(inputs: Path, output: Path, *, sample_target=5000, spacing=30.,
     # Small fits spend more time dispatching work than growing trees at higher worker counts.
     automatic = min(2 if sample_target <= 1000 else 4, max(1, cores - 1))
     workers = automatic if n_jobs == -1 else min(n_jobs, cores)
+    skip_benchmarks = skip_benchmarks or fast
+    skip_block_sensitivity = skip_block_sensitivity or fast
+    execution = {"n_jobs": workers, "fast": fast, "select_trees": select_trees, "select_fraction": select_fraction,
+                 "benchmarks": "skipped" if skip_benchmarks else "completed",
+                 "block_sensitivity": "skipped" if skip_block_sensitivity else "completed"}
     LOGGER.info("Random Forest workers: %s", workers)
     if (output / MANIFEST).exists():
         raise ValueError(f"Forecast output already exists at {output}. Choose a new output folder.")
@@ -263,11 +269,11 @@ def run_forecast(inputs: Path, output: Path, *, sample_target=5000, spacing=30.,
             models = {MAIN: (forest(params, n_jobs=workers).fit(training.x, training.y), None),
                       THREE: (forest(three_params, n_jobs=workers).fit(three.x, three.y), None)}
         with measure("fit_benchmarks"):
-            if not fast:
+            if not skip_benchmarks:
                 models.update(fit_benchmarks(training, names, params, n_jobs=workers))
         with measure("block_sensitivity"):
             sensitivity = ([{"block_m": size, "status": "skipped"} for size in (1000, 2000, 5000)]
-                           if fast else block_sensitivity(training, params, n_jobs=workers))
+                           if skip_block_sensitivity else block_sensitivity(training, params, n_jobs=workers))
         cohorts, pooled, summary, details = _evaluate(inputs, profile, inside, geometry, roads, models, calibrators, dates)
         with measure("forecast_inference"):
             x, _, pixels, _, dates["2026"] = anchor_predictors(inputs, 2026, profile, inside, geometry, roads.get(2026))
@@ -304,7 +310,7 @@ def run_forecast(inputs: Path, output: Path, *, sample_target=5000, spacing=30.,
     with atomic_path(model_dir / "forecast_rf.joblib") as temporary:
         joblib.dump({"estimator": primary, "calibration": asdict(calibrators[MAIN]), "metadata": config}, temporary, compress=3)
     write_json(model_dir / "forecast_model_metadata.json", config)
-    report = {**config, "calibration": {key: asdict(value) for key, value in calibrators.items()},
+    report = {**config, "execution": execution, "calibration": {key: asdict(value) for key, value in calibrators.items()},
               "target": "Dynamic World standing trees at anchor to observed built class at endpoint",
               "metrics_scope": "Full observed endpoint area per cohort. Pooled values count pixel-periods, including repeated places.",
               "training_cohorts": counts, "feature_periods": dates, "variogram": variogram,
@@ -351,7 +357,7 @@ def run_forecast(inputs: Path, output: Path, *, sample_target=5000, spacing=30.,
     zones = _zones(profile, pixels, probability, percentile, spread, geometry, patrol_roads, provenance)
     with atomic_path(output / "forecast_patrol_zones.geojson") as temporary:
         zones.to_file(temporary, driver="GeoJSON", index=False)
-    stats = {"standing_forest_ha": len(probability) * .01, "high_risk_ha": float((percentile >= 90).sum() * .01),
+    stats = {"execution": execution, "standing_forest_ha": len(probability) * .01, "high_risk_ha": float((percentile >= 90).sum() * .01),
              "high_priority_zones": int((zones["tier"] == "High Risk").sum()) if not zones.empty else 0,
              "average_tree_agreement": float(np.mean(1 - 2 * np.sqrt(spread)))}
     manifest = {**config, "input_sources": source, "annual_health": health, "stats": stats, "disclaimer": DISCLAIMER,
@@ -376,6 +382,8 @@ def main():
     parser.add_argument("--select-trees", type=int, help="Cap trees per CV candidate (default: full candidate counts).")
     parser.add_argument("--select-fraction", type=float, default=1., help="Fraction of each training fold used in candidate selection.")
     parser.add_argument("--fast", action="store_true", help="Development preset with fewer samples and trees, and optional stages skipped.")
+    parser.add_argument("--skip-benchmarks", action="store_true", help="Fit only the primary forecast models.")
+    parser.add_argument("--skip-block-sensitivity", action="store_true", help="Skip the 1/2/5 km sensitivity fits.")
     args = parser.parse_args()
     logging.basicConfig(level=logging.INFO, format="%(levelname)s %(message)s")
     if args.output.exists() and any(args.output.iterdir()):
@@ -402,7 +410,8 @@ def main():
             report, manifest = run_forecast(inputs, args.output, sample_target=args.samples, spacing=args.spacing_m,
                                             road_history=roads, patrol_roads=args.patrol_roads, n_jobs=args.n_jobs,
                                             select_trees=args.select_trees, select_fraction=args.select_fraction,
-                                            fast=args.fast)
+                                            fast=args.fast, skip_benchmarks=args.skip_benchmarks,
+                                            skip_block_sensitivity=args.skip_block_sensitivity)
     except (EarthEngineSetupError, OSError, ValueError) as exc:
         parser.error(str(exc))
     finally:
