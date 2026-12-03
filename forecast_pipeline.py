@@ -499,7 +499,7 @@ def main():
     if args.mode != "precomputed" and args.inputs:
         parser.error("--inputs is only valid in precomputed mode.")
     if args.mode != "live" and args.official_esz:
-        parser.error("For precomputed mode the analysis boundary must be part of the bundle.")
+        parser.error("--official-esz is valid only in live mode. Precomputed runs use their bundle boundary.")
     inputs = args.inputs or args.output / "inputs"
     roads = args.road_history
     recorder = StageRecorder()
