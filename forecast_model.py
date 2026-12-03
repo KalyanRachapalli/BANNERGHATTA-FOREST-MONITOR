@@ -23,6 +23,16 @@ CANDIDATES = (
     {"n_estimators": 400, "max_depth": None, "min_samples_leaf": 12, "max_features": "sqrt", "class_weight": "balanced"},
     {"n_estimators": 500, "max_depth": 10, "min_samples_leaf": 16, "max_features": 0.8, "class_weight": None},
 )
+WIDE_CANDIDATES = CANDIDATES + (
+    {"n_estimators": 200, "max_depth": 6, "min_samples_leaf": 4, "max_features": .5, "class_weight": None, "max_samples": .7},
+    {"n_estimators": 250, "max_depth": 8, "min_samples_leaf": 6, "max_features": .8, "class_weight": "balanced", "max_samples": .7},
+    {"n_estimators": 300, "max_depth": 12, "min_samples_leaf": 6, "max_features": "sqrt", "class_weight": None, "max_samples": .8},
+    {"n_estimators": 300, "max_depth": 16, "min_samples_leaf": 14, "max_features": .5, "class_weight": "balanced_subsample", "max_samples": .8},
+    {"n_estimators": 350, "max_depth": None, "min_samples_leaf": 6, "max_features": .7, "class_weight": "balanced", "max_samples": .9},
+    {"n_estimators": 400, "max_depth": 12, "min_samples_leaf": 20, "max_features": 1., "class_weight": None, "max_samples": .7},
+    {"n_estimators": 450, "max_depth": 18, "min_samples_leaf": 4, "max_features": .8, "class_weight": None, "max_samples": .9},
+    {"n_estimators": 500, "max_depth": None, "min_samples_leaf": 20, "max_features": .7, "class_weight": "balanced_subsample", "max_samples": .8},
+)
 TOP_FRACTIONS = (.05, .10, .20)
 
 
@@ -363,8 +373,8 @@ def block_sensitivity(data, params, *, n_jobs=2, selection_block=None, selection
     return rows
 
 
-def hgb_classifier():
-    return HistGradientBoostingClassifier(random_state=SEED, max_iter=100)
+def hgb_classifier(params=None):
+    return HistGradientBoostingClassifier(random_state=SEED, **({"max_iter": 100} if params is None else params))
 
 
 class AveragedClassifier(ClassifierMixin, BaseEstimator):
@@ -391,11 +401,11 @@ class AveragedClassifier(ClassifierMixin, BaseEstimator):
         return (self.rf_.predict_proba(x) + self.hgb_.predict_proba(x)) / 2
 
 
-def fit_benchmarks(data, names, params, *, n_jobs=2, ablation_trees=None, skip_ablations=False):
+def fit_benchmarks(data, names, params, *, n_jobs=2, ablation_trees=None, skip_ablations=False, hgb_params=None):
     """Refit all comparisons on precisely the training cohorts used by the RF."""
     all_columns = list(range(len(names)))
     definitions = {
-        "hist_gradient_boosting": (hgb_classifier(), all_columns),
+        "hist_gradient_boosting": (hgb_classifier(hgb_params), all_columns),
         "logistic_regression": (make_pipeline(StandardScaler(), LogisticRegression(max_iter=400)), all_columns),
     }
     for feature in ("d_road", "d_edge"):

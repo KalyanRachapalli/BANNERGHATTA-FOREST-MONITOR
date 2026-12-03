@@ -3,7 +3,15 @@ from time import perf_counter
 
 import numpy as np
 
-from forecast_model import CANDIDATES, buffered_folds, crossfit, forest, objective_summary
+from forecast_model import (
+    CANDIDATES,
+    buffered_folds,
+    crossfit,
+    forest,
+    hgb_classifier,
+    model_metrics,
+    objective_summary,
+)
 
 
 def forward_folds(data, *, gap=1, last_year=2021):
@@ -73,3 +81,41 @@ def drop_cohort_duplicates(data, counts, negative_ratio):
                         "sampled_positive_fraction": target / len(keep) if keep else None})
         offset = end
     return data.subset(np.asarray(retained, dtype=int)), revised
+
+
+def tune_hgb(data, block_size):
+    """Stop growing boosting candidates when buffered validation stops improving."""
+    started = perf_counter()
+    folds = buffered_folds(data, block_size)
+    if not folds:
+        raise ValueError("Tuned HGB needs buffered TRAIN folds.")
+    settings = [
+        {"learning_rate": .1, "max_leaf_nodes": 31, "l2_regularization": 0.},
+        {"learning_rate": .06, "max_leaf_nodes": 15, "l2_regularization": .5},
+        {"learning_rate": .15, "max_leaf_nodes": 15, "l2_regularization": 1.},
+        {"learning_rate": .1, "max_leaf_nodes": 7, "l2_regularization": 2.},
+    ]
+    _, _, default_folds = crossfit(hgb_classifier(), data, folds)
+    default = objective_summary(default_folds)
+    candidates = []
+    for setting in settings:
+        estimators = [hgb_classifier({**setting, "max_iter": 20, "warm_start": True, "early_stopping": False})
+                      for _ in folds]
+        checkpoints, best, stale = [], None, 0
+        for rounds in range(20, 101, 20):
+            scores = []
+            for model, (train, valid) in zip(estimators, folds, strict=True):
+                model.set_params(max_iter=rounds).fit(data.x[train], data.y[train])
+                metrics = model_metrics(data.y[valid], model.predict_proba(data.x[valid])[:, 1])
+                scores.append({"pr_auc": metrics["pr_auc"], "top_10_capture": metrics["top_area"]["10"]["capture"]})
+            row = {"params": {**setting, "max_iter": rounds, "early_stopping": False}, **objective_summary(scores)}
+            checkpoints.append(row)
+            if best is None or row["objective"] > best["objective"]:
+                best, stale = row, 0
+            else:
+                stale += 1
+            if stale == 2:
+                break
+        candidates.append({**best, "checkpoints": checkpoints})
+    winner = max(candidates, key=lambda row: row["objective"])
+    return {**winner, "candidates": candidates, "default_spatial_cv": default, "seconds": perf_counter() - started}

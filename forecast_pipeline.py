@@ -35,7 +35,12 @@ from forecast_data import (
     validate_inputs,
     write_json,
 )
-from forecast_experiments import drop_cohort_duplicates, duplicate_counts, temporal_cv
+from forecast_experiments import (
+    drop_cohort_duplicates,
+    duplicate_counts,
+    temporal_cv,
+    tune_hgb,
+)
 from forecast_features import (
     EXTRA_FEATURES,
     FEATURES,
@@ -50,6 +55,7 @@ from forecast_features import (
 )
 from forecast_model import (
     SEED,
+    WIDE_CANDIDATES,
     AveragedClassifier,
     Samples,
     block_sensitivity,
@@ -282,7 +288,7 @@ def run_forecast(inputs: Path, output: Path, *, sample_target=5000, spacing=30.,
                  patrol_roads=None, n_jobs=-1, select_trees=None, select_fraction=1., fast=False,
                  skip_benchmarks=False, skip_block_sensitivity=False, eval_negative_fraction=1.,
                  persistence=False, built_prob_threshold=None, extra_features=False, neg_ratio=1, ensemble=False,
-                 refit_final=False, halving=False, ablation_trees=None, skip_ablations=False, temporal_study=False, cross_cohort_spacing=False, _publish_manifest=True):
+                 refit_final=False, halving=False, ablation_trees=None, skip_ablations=False, temporal_study=False, cross_cohort_spacing=False, wide_search=False, tuned_hgb=False, _publish_manifest=True):
     """Read local forecast inputs and write a completion manifest last."""
     _validate_options(sample_target, spacing, neg_ratio, built_prob_threshold, eval_negative_fraction,
                       select_trees, select_fraction, fast, n_jobs, ablation_trees)
@@ -296,7 +302,7 @@ def run_forecast(inputs: Path, output: Path, *, sample_target=5000, spacing=30.,
     cv_workers = min(6, max(1, cores - 1)) if n_jobs == -1 else workers
     skip_benchmarks = skip_benchmarks or fast
     skip_block_sensitivity = skip_block_sensitivity or fast
-    execution = {"n_jobs": workers, "requested_n_jobs": n_jobs, "cv_workers": cv_workers, "halving": halving, "temporal_cv": temporal_study, "cross_cohort_spacing": cross_cohort_spacing,
+    execution = {"n_jobs": workers, "requested_n_jobs": n_jobs, "cv_workers": cv_workers, "halving": halving or wide_search, "wide_search": wide_search, "tuned_hgb": tuned_hgb, "temporal_cv": temporal_study, "cross_cohort_spacing": cross_cohort_spacing,
                  "training_label_rule": {"endpoint": "built_probability" if built_prob_threshold is not None else "argmax",
                                          "threshold": built_prob_threshold, "require_persistence": persistence},
                  "test_label_rule": "argmax_endpoint", "fast": fast, "select_trees": select_trees, "select_fraction": select_fraction,
@@ -338,27 +344,39 @@ def run_forecast(inputs: Path, output: Path, *, sample_target=5000, spacing=30.,
                 block_size, preferred, fold_counts[block_size])
     variogram.update(preferred_block_m=preferred, joint_fold_counts=fold_counts)
     with threadpool_limits(limits=min(workers, 2)):
+        selection_started = perf_counter()
         with measure("select_forest"):
             selection = {"n_jobs": workers, "select_trees": select_trees,
-                         "select_fraction": select_fraction, "with_oof": True, "fold_jobs": cv_workers, "halving": halving}
+                         "select_fraction": select_fraction, "with_oof": True, "fold_jobs": cv_workers, "halving": halving or wide_search}
+            if wide_search:
+                selection["candidates"] = WIDE_CANDIDATES
             params, cv, main_oof = select_forest(training, block_size, **selection)
             three_params, three_cv, three_oof = select_forest(three, block_size, **selection)
             if fast:
                 params = {**params, "n_estimators": min(params["n_estimators"], 100)}
                 three_params = {**three_params, "n_estimators": min(three_params["n_estimators"], 100)}
                 main_oof = three_oof = None
+        selection_seconds = perf_counter() - selection_started
         with measure("calibrate"):
             calibrators = {MAIN: calibrate(training, block_size, params, area_rate, n_jobs=workers, oof=main_oof),
                            THREE: calibrate(three, block_size, three_params, area_rate, n_jobs=workers, oof=three_oof)}
         with measure("fit_primary"):
             models = {MAIN: (forest(params, n_jobs=workers).fit(training.x, training.y), None),
                       THREE: (forest(three_params, n_jobs=workers).fit(three.x, three.y), None)}
+        experiments = {}
+        if wide_search:
+            experiments["wide_search"] = {"seconds": selection_seconds}
+        hgb_parameters = None
+        if tuned_hgb:
+            with measure("tuned_hgb"):
+                experiments["tuned_hgb"] = tune_hgb(training, block_size)
+                hgb_parameters = experiments["tuned_hgb"]["params"]
+                execution["hgb_params"] = hgb_parameters
         with measure("fit_benchmarks"):
             if not skip_benchmarks:
                 models.update(fit_benchmarks(training, names, params, n_jobs=workers, ablation_trees=ablation_trees,
-                                             skip_ablations=skip_ablations))
+                                             skip_ablations=skip_ablations, hgb_params=hgb_parameters))
         spatial_cv = {MAIN: cv, THREE: three_cv}
-        experiments = {}
         if cross_cohort_spacing:
             with measure("cross_cohort_spacing"):
                 started = perf_counter()
@@ -376,14 +394,12 @@ def run_forecast(inputs: Path, output: Path, *, sample_target=5000, spacing=30.,
         if ensemble:
             with measure("ensemble"):
                 rf, _ = models[MAIN]
-                hgb = models["hist_gradient_boosting"][0] if "hist_gradient_boosting" in models else hgb_classifier().fit(training.x, training.y)
+                hgb = models["hist_gradient_boosting"][0] if "hist_gradient_boosting" in models else hgb_classifier(hgb_parameters).fit(training.x, training.y)
                 blend = AveragedClassifier.from_fitted(rf, hgb)
                 keep, p, fold_scores = crossfit(blend, training, buffered_folds(training, block_size))
                 calibrators[ENSEMBLE] = calibrate(training, block_size, params, area_rate, oof=(keep, p))
-                pr = float(np.mean([row["pr_auc"] for row in fold_scores]))
-                capture = float(np.mean([row["top_10_capture"] for row in fold_scores]))
-                spatial_cv[ENSEMBLE] = [{"pr_auc": pr, "top_10_capture": capture, "objective": (pr + capture) / 2,
-                                         "folds": fold_scores, "pooled_oof": model_metrics(training.y[keep], p)}]
+                spatial_cv[ENSEMBLE] = [{**objective_summary(fold_scores),
+                                         "pooled_oof": model_metrics(training.y[keep], p)}]
                 models[ENSEMBLE] = (blend, None)
         with measure("block_sensitivity"):
             sensitivity = ([{"block_m": size, "status": "skipped"} for size in (1000, 2000, 5000)]
@@ -545,6 +561,8 @@ def main():
     parser.add_argument("--temporal-cv", action="store_true", help="Report TRAIN-only forward-chaining validation with a one-year embargo.")
     parser.add_argument("--cross-cohort-spacing", action="store_true",
                         help="Keep each exact coordinate once across cohorts while preserving each retained class ratio.")
+    parser.add_argument("--wide-search", action="store_true", help="Screen 12 RF configurations using successive halving.")
+    parser.add_argument("--tuned-hgb", action="store_true", help="Tune HGB and stopping iteration on buffered TRAIN folds.")
     args = parser.parse_args()
     logging.basicConfig(level=logging.INFO, format="%(levelname)s %(message)s")
     if args.output.exists() and any(args.output.iterdir()):
@@ -584,7 +602,8 @@ def main():
                                             persistence=args.persistent_labels, built_prob_threshold=args.built_prob_threshold,
                                             extra_features=args.extra_features, neg_ratio=args.neg_ratio, ensemble=args.ensemble, refit_final=args.refit_final, halving=args.halving,
                                             ablation_trees=args.ablation_trees, skip_ablations=args.skip_ablations,
-                                            temporal_study=args.temporal_cv, cross_cohort_spacing=args.cross_cohort_spacing, _publish_manifest=False)
+                                            temporal_study=args.temporal_cv, cross_cohort_spacing=args.cross_cohort_spacing, wide_search=args.wide_search,
+                                            tuned_hgb=args.tuned_hgb, _publish_manifest=False)
         recorder.write(args.output)
         write_json(args.output / MANIFEST, manifest)
     except (EarthEngineSetupError, OSError, ValueError) as exc:
