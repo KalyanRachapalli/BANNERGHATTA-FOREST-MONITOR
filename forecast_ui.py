@@ -132,7 +132,20 @@ def _table_row(label, metrics):
     return row
 
 
-def _accuracy_tab(report):
+def _accuracy_tab(report, manifest):
+    st.subheader("Data source")
+    provenance = manifest.get("provenance", report.get("provenance", "Unknown"))
+    settings = manifest.get("stats", {}).get("execution", report.get("execution", {}))
+    label = settings.get("training_label_rule", {})
+    threshold = label.get("threshold", settings.get("built_prob_threshold"))
+    rule = f"Built probability at least {threshold:g}" if threshold is not None else "Dynamic World argmax"
+    if label.get("require_persistence", settings.get("persistent_labels", False)):
+        rule += " with persistence where follow-up is available"
+    st.write(f"**{provenance}** | TRAIN labels use {rule} | TRAIN negative-to-positive ratio {settings.get('neg_ratio', 1)}:1.")
+    st.caption("TEST labels use Dynamic World argmax.")
+    features = manifest.get("feature_names", report.get("feature_names", []))
+    st.write("Forecast predictors")
+    st.write(", ".join(features) if features else "Feature names unavailable.")
     st.write("The model was fitted using only outcomes through 2021. Testing covers unseen 3-year periods "
              "2021–2024, 2022–2025, and 2023–2026. Shared locations may appear in multiple test periods.")
     execution = report.get("execution", {})
@@ -145,6 +158,13 @@ def _accuracy_tab(report):
     a.metric("Top-10% Area Capture Rate", _metric(pooled.get("top_area", {}).get("10", {}).get("capture"), ".1%"))
     b.metric("PR-AUC", _metric(pooled.get("pr_auc")))
     c.metric("ROC-AUC", _metric(pooled.get("roc_auc")))
+    uncertainty = report.get("test_uncertainty", {})
+    if uncertainty.get("status") == "ok":
+        bounds = uncertainty["models"][MAIN]
+        capture = " to ".join(f"{x:.1%}" for x in bounds["capture_top_10"])
+        pr = " to ".join(f"{x:.3f}" for x in bounds["pr_auc"])
+        roc = " to ".join(f"{x:.3f}" for x in bounds["roc_auc"])
+        st.caption(f"95% spatial-block intervals | Capture {capture} | PR-AUC {pr} | ROC-AUC {roc}")
     st.caption("Capture is the fraction of observed conversions found in the highest ranked 10% of evaluated forest area. Cards pool all three periods.")
     st.dataframe([_table_row(row["cohort"], row["models"][MAIN]) for row in report["cohorts"]], hide_index=True)
     with st.expander("Compare Models & Baselines"):
@@ -228,7 +248,7 @@ def render_forecast_tabs(tabs=None):
             with tab:
                 st.error(f"Forecast files could not be opened: {exc}")
         return
-    for tab, render in zip(tabs, (lambda: _forecast_tab(root, manifest, report), lambda: _accuracy_tab(report),
+    for tab, render in zip(tabs, (lambda: _forecast_tab(root, manifest, report), lambda: _accuracy_tab(report, manifest),
                                   lambda: _patrol_tab(root, manifest)), strict=True):
         with tab:
             if manifest["provenance"] == "SYNTHETIC":
