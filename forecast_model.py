@@ -168,6 +168,17 @@ def residual_block_size(data):
                       "estimated_range_m": estimated, "sill": sill, "lags": bins}
 
 
+def shared_block_size(main, three, preferred):
+    """Preserve the original block size when both training datasets can use it."""
+    counts = {}
+    for size in dict.fromkeys((preferred, 1000, 500, 250)):
+        counts[size] = (len(buffered_folds(main, size)), len(buffered_folds(three, size)))
+        if min(counts[size]) >= 2:
+            return size, counts
+    raise ValueError(f"MAIN and THREE each require two usable buffered folds. "
+                     f"Fold counts by block size in metres (MAIN, THREE): {counts}")
+
+
 def forest(params, *, n_jobs=2):
     return RandomForestClassifier(**params, random_state=SEED, n_jobs=n_jobs)
 

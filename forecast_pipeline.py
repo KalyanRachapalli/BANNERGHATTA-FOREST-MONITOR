@@ -62,6 +62,7 @@ from forecast_model import (
     predict,
     residual_block_size,
     select_forest,
+    shared_block_size,
 )
 from gee_pipeline import EarthEngineSetupError
 from performance import StageRecorder, _active, measure, timed
@@ -315,7 +316,11 @@ def run_forecast(inputs: Path, output: Path, *, sample_target=5000, spacing=30.,
                                             extra_features=extra_features, neg_ratio=neg_ratio)
     three = training.subset(training.horizon == 3)
     area_rate = _three_year_area_rate(counts)
-    block_size, variogram = residual_block_size(training)
+    preferred, variogram = residual_block_size(training)
+    block_size, fold_counts = shared_block_size(training, three, preferred)
+    LOGGER.info("Spatial CV block: %d m (preferred %d; usable MAIN/THREE folds %s)",
+                block_size, preferred, fold_counts[block_size])
+    variogram.update(preferred_block_m=preferred, joint_fold_counts=fold_counts)
     with threadpool_limits(limits=min(workers, 2)):
         with measure("select_forest"):
             selection = {"n_jobs": workers, "select_trees": select_trees,
