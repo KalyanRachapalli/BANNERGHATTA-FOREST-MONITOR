@@ -63,3 +63,14 @@ def pooled_intervals(y, xy, predictions, block_size, weights=None, *, draws=200)
         distributions[name] = {key: np.asarray([row[key] for row in rows]) for key in rows[0]}
         summaries[name] = {key: interval(values) for key, values in distributions[name].items()}
     return {**metadata, "status": "ok", "valid_draws": len(valid), "models": summaries}, distributions
+
+
+
+def paired_intervals(draws, left, right):
+    if left not in draws or right not in draws:
+        return {"status": "unavailable"}
+    result = {"status": "ok"}
+    for metric in ("pr_auc", "capture_top_10"):
+        low, high = interval(draws[left][metric] - draws[right][metric])
+        result[metric] = {"ci95": [low, high], "excludes_zero": low > 0 or high < 0}
+    return result

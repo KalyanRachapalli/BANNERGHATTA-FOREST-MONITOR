@@ -80,7 +80,7 @@ from forecast_model import (
     select_forest,
     shared_block_size,
 )
-from forecast_uncertainty import pooled_intervals
+from forecast_uncertainty import paired_intervals, pooled_intervals
 from gee_pipeline import EarthEngineSetupError
 from performance import StageRecorder, _active, measure, timed
 from run_metadata import _sha256
@@ -479,7 +479,7 @@ def run_forecast(inputs: Path, output: Path, *, sample_target=5000, spacing=30.,
             sensitivity = ([{"block_m": size, "status": "skipped"} for size in (1000, 2000, 5000)]
                            if skip_block_sensitivity else block_sensitivity(training, params, n_jobs=workers,
                                                                           selection_block=block_size, selection_oof=main_oof))
-        cohorts, pooled, summary, details, uncertainty, _test_draws = _evaluate(
+        cohorts, pooled, summary, details, uncertainty, test_draws = _evaluate(
             inputs, profile, inside, geometry, roads, models, calibrators, dates,
             negative_fraction=eval_negative_fraction, extra_features=extra_features, block_size=block_size)
 
@@ -539,10 +539,18 @@ def run_forecast(inputs: Path, output: Path, *, sample_target=5000, spacing=30.,
                            "option_1": baseline, "pr_auc_delta": difference(multi.get("pr_auc"), baseline.get("pr_auc")),
                            "top_10_capture_delta": difference(multi.get("top_area", {}).get("10", {}).get("capture"),
                                                               baseline.get("top_area", {}).get("10", {}).get("capture"))})
+    paired = paired_intervals(test_draws, MAIN, THREE)
+    comparison[-1]["paired_spatial_bootstrap"] = paired
     write_json(model_dir / "horizon_comparison.json", comparison)
+    paired_columns = {}
+    for metric in ("pr_auc", "capture_top_10"):
+        if metric in paired:
+            paired_columns[f"{metric}_delta_ci95_low"], paired_columns[f"{metric}_delta_ci95_high"] = paired[metric]["ci95"]
+            paired_columns[f"{metric}_delta_excludes_zero"] = paired[metric]["excludes_zero"]
     _write_csv(model_dir / "horizon_comparison.csv", [
         {"provenance": row["provenance"], **_metrics_row(row["cohort"], name, row[option], True),
-         "pr_auc_delta_option_1_plus_3": row["pr_auc_delta"], "top_10_capture_delta_option_1_plus_3": row["top_10_capture_delta"]}
+         "pr_auc_delta_option_1_plus_3": row["pr_auc_delta"], "top_10_capture_delta_option_1_plus_3": row["top_10_capture_delta"],
+         **(paired_columns if "paired_spatial_bootstrap" in row else {})}
         for row in comparison for name, option in ((MAIN, "option_1_plus_3"), (THREE, "option_1"))])
 
     # All reported TEST scores were written above, before a possible production refit.
