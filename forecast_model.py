@@ -32,9 +32,11 @@ class Samples:
     y: np.ndarray
     xy: np.ndarray
     horizon: np.ndarray
+    anchor: np.ndarray | None = None
 
     def subset(self, mask):
-        return Samples(self.x[mask], self.y[mask], self.xy[mask], self.horizon[mask])
+        return Samples(self.x[mask], self.y[mask], self.xy[mask], self.horizon[mask],
+                       None if self.anchor is None else self.anchor[mask])
 
 
 def model_metrics(y, p, *, curves=False, weights=None):

@@ -34,6 +34,7 @@ from forecast_data import (
     validate_inputs,
     write_json,
 )
+from forecast_experiments import temporal_cv
 from forecast_features import (
     EXTRA_FEATURES,
     FEATURES,
@@ -122,10 +123,11 @@ def _train_samples(root, profile, inside, geometry, roads, sample_target, spacin
             sample_x = x[chosen]
             sample_x[:, horizon_col] = horizon
             arrays.append(Samples(sample_x, endpoint_labels[chosen],
-                                  xy[chosen], np.full(len(chosen), horizon, dtype="uint8")))
+                                  xy[chosen], np.full(len(chosen), horizon, dtype="uint8"),
+                                   np.full(len(chosen), anchor, dtype="uint16")))
     if not sum(row["sampled"] for row in counts):
         raise ValueError("No training cohorts contain both observed forest-to-built events and negatives.")
-    return Samples(*(np.concatenate([getattr(data, name) for data in arrays]) for name in ("x", "y", "xy", "horizon"))), counts, dates
+    return Samples(*(np.concatenate([getattr(data, name) for data in arrays]) for name in ("x", "y", "xy", "horizon", "anchor"))), counts, dates
 
 
 @timed("evaluate")
@@ -279,7 +281,7 @@ def run_forecast(inputs: Path, output: Path, *, sample_target=5000, spacing=30.,
                  patrol_roads=None, n_jobs=-1, select_trees=None, select_fraction=1., fast=False,
                  skip_benchmarks=False, skip_block_sensitivity=False, eval_negative_fraction=1.,
                  persistence=False, built_prob_threshold=None, extra_features=False, neg_ratio=1, ensemble=False,
-                 refit_final=False, halving=False, ablation_trees=None, skip_ablations=False, _publish_manifest=True):
+                 refit_final=False, halving=False, ablation_trees=None, skip_ablations=False, temporal_study=False, _publish_manifest=True):
     """Read local forecast inputs and write a completion manifest last."""
     _validate_options(sample_target, spacing, neg_ratio, built_prob_threshold, eval_negative_fraction,
                       select_trees, select_fraction, fast, n_jobs, ablation_trees)
@@ -293,7 +295,7 @@ def run_forecast(inputs: Path, output: Path, *, sample_target=5000, spacing=30.,
     cv_workers = min(6, max(1, cores - 1)) if n_jobs == -1 else workers
     skip_benchmarks = skip_benchmarks or fast
     skip_block_sensitivity = skip_block_sensitivity or fast
-    execution = {"n_jobs": workers, "requested_n_jobs": n_jobs, "cv_workers": cv_workers, "halving": halving,
+    execution = {"n_jobs": workers, "requested_n_jobs": n_jobs, "cv_workers": cv_workers, "halving": halving, "temporal_cv": temporal_study,
                  "training_label_rule": {"endpoint": "built_probability" if built_prob_threshold is not None else "argmax",
                                          "threshold": built_prob_threshold, "require_persistence": persistence},
                  "test_label_rule": "argmax_endpoint", "fast": fast, "select_trees": select_trees, "select_fraction": select_fraction,
@@ -350,6 +352,11 @@ def run_forecast(inputs: Path, output: Path, *, sample_target=5000, spacing=30.,
                 models.update(fit_benchmarks(training, names, params, n_jobs=workers, ablation_trees=ablation_trees,
                                              skip_ablations=skip_ablations))
         spatial_cv = {MAIN: cv, THREE: three_cv}
+        experiments = {}
+        if temporal_study:
+            with measure("temporal_cv"):
+                experiments["temporal_cv"] = {MAIN: temporal_cv(training, block_size, cv_workers, fast),
+                                               THREE: temporal_cv(three, block_size, cv_workers, fast)}
         if ensemble:
             with measure("ensemble"):
                 rf, _ = models[MAIN]
@@ -403,6 +410,8 @@ def run_forecast(inputs: Path, output: Path, *, sample_target=5000, spacing=30.,
               "pooled": pooled, "block_size_sensitivity": sensitivity, **details,
               "comparisons_unavailable": [] if roads else ["d_road_only", "without_d_road"],
               "driver_importance": {name: float(value) for name, value in zip(names, primary.feature_importances_, strict=True)}}
+    if experiments:
+        report["training_experiments"] = experiments
     write_json(model_dir / "forecast_evaluation.json", report)
     for filename, rows in (("forecast_evaluation", summary), ("forecast_training_cohorts", counts), *details.items()):
         _write_csv(model_dir / (filename + ".csv"), [{"provenance": provenance, **row} for row in rows])
@@ -515,6 +524,7 @@ def main():
     parser.add_argument("--halving", action="store_true", help="Screen RF candidates at quarter rows/trees, then compare the best two.")
     parser.add_argument("--ablation-trees", type=int, help="Override the number of trees in each feature-removal forest.")
     parser.add_argument("--skip-ablations", action="store_true", help="Skip the feature-removal forests.")
+    parser.add_argument("--temporal-cv", action="store_true", help="Report TRAIN-only forward-chaining validation with a one-year embargo.")
     args = parser.parse_args()
     logging.basicConfig(level=logging.INFO, format="%(levelname)s %(message)s")
     if args.output.exists() and any(args.output.iterdir()):
@@ -554,7 +564,7 @@ def main():
                                             persistence=args.persistent_labels, built_prob_threshold=args.built_prob_threshold,
                                             extra_features=args.extra_features, neg_ratio=args.neg_ratio, ensemble=args.ensemble, refit_final=args.refit_final, halving=args.halving,
                                             ablation_trees=args.ablation_trees, skip_ablations=args.skip_ablations,
-                                            _publish_manifest=False)
+                                            temporal_study=args.temporal_cv, _publish_manifest=False)
         recorder.write(args.output)
         write_json(args.output / MANIFEST, manifest)
     except (EarthEngineSetupError, OSError, ValueError) as exc:

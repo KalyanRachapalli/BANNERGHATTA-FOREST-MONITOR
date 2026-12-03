@@ -98,3 +98,20 @@ def test_parallel_fold_predictions_match_sequential():
     np.testing.assert_array_equal(left[0], right[0])
     np.testing.assert_allclose(left[1], right[1], rtol=0, atol=1e-14)
     assert left[2] == right[2]
+
+def test_forward_folds_enforce_embargo_and_exclude_reserved_outcomes():
+    from forecast_experiments import forward_folds
+    from forecast_model import Samples
+
+    anchor = np.repeat([2016, 2017, 2018, 2019, 2020], 2)
+    x = np.zeros((10, 2))
+    data = Samples(x, np.tile([0, 1], 5), x, np.ones(10, dtype="int64"), anchor)
+    folds = forward_folds(data, gap=1)
+    assert folds
+    for cutoff, train, valid in folds:
+        assert (anchor[train] + data.horizon[train]).max() <= cutoff
+        assert anchor[valid].min() >= cutoff + 2
+        assert (anchor[valid] + data.horizon[valid]).min() > anchor[train].max()
+    data.horizon[-1] = 2
+    with pytest.raises(ValueError, match="beyond the TRAIN cutoff"):
+        forward_folds(data)
