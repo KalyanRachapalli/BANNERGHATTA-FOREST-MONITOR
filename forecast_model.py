@@ -151,21 +151,44 @@ def crossfit(estimator, data, folds, columns=None):
     return keep, votes[keep] / counts[keep], scores
 
 
-def select_forest(data, block_size, *, n_jobs=2):
+def select_forest(data, block_size, *, n_jobs=2, select_trees=None, select_fraction=1., with_oof=False):
     """Tune on training cohorts only, with equal weight on PR and top-10 capture."""
     folds = buffered_folds(data, block_size)
     if len(folds) < 2:
         raise ValueError("Forecast training needs at least two usable buffered spatial folds.")
+    selection_folds = folds
+    if select_fraction < 1:
+        rng = np.random.default_rng(SEED)
+        selection_folds = []
+        for train, valid in folds:
+            pieces = []
+            for label in (0, 1):
+                group = train[data.y[train] == label]
+                size = int(np.ceil(len(group) * select_fraction))
+                pieces.append(rng.choice(group, size, replace=False))
+            selection_folds.append((np.sort(np.concatenate(pieces)), valid))
     results = []
+    best = None
+    oof = None
     for params in CANDIDATES:
-        keep, p, scores = crossfit(forest(params, n_jobs=n_jobs), data, folds)
+        candidate = {**params, "n_estimators": min(params["n_estimators"], select_trees or params["n_estimators"])}
+        keep, p, scores = crossfit(forest(candidate, n_jobs=n_jobs), data, selection_folds)
         metrics = model_metrics(data.y[keep], p)
         pr = float(np.mean([row["pr_auc"] for row in scores]))
         capture = float(np.mean([row["top_10_capture"] for row in scores]))
-        results.append({"params": params, "pr_auc": pr, "top_10_capture": capture,
-                        "objective": (pr + capture) / 2, "folds": scores, "pooled_oof": metrics})
-    winner = max(results, key=lambda row: row["objective"])
-    return winner["params"], results
+        row = {"params": params, "pr_auc": pr, "top_10_capture": capture,
+               "objective": (pr + capture) / 2, "folds": scores, "pooled_oof": metrics}
+        if candidate != params or select_fraction < 1:
+            row["selection_trees"] = candidate["n_estimators"]
+            row["selection_fraction"] = select_fraction
+        results.append(row)
+        if best is None or row["objective"] > best["objective"]:
+            best = row
+            # The exact full-count OOF scores can serve calibration without repeating the fits.
+            oof = (keep, p) if with_oof and candidate == params and select_fraction == 1 else None
+    if with_oof:
+        return best["params"], results, oof
+    return best["params"], results
 
 
 @dataclass
@@ -181,8 +204,11 @@ class Calibration:
         return expit(self.intercept + self.coefficient * logit(np.clip(p, 1e-6, 1 - 1e-6)) + self.offset)
 
 
-def calibrate(data, block_size, params, area_prevalence, *, n_jobs=2):
-    keep, p, _ = crossfit(forest(params, n_jobs=n_jobs), data, buffered_folds(data, block_size))
+def calibrate(data, block_size, params, area_prevalence, *, n_jobs=2, oof=None):
+    if oof is None:
+        keep, p, _ = crossfit(forest(params, n_jobs=n_jobs), data, buffered_folds(data, block_size))
+    else:
+        keep, p = oof
     focus = data.horizon[keep] == 3
     labels, raw = data.y[keep][focus], p[focus]
     if np.unique(labels).size != 2 or not 0 < area_prevalence < 1:

@@ -208,10 +208,17 @@ def _write_raster(path, profile, bands, descriptions, provenance, cache_key):
 
 
 def run_forecast(inputs: Path, output: Path, *, sample_target=5000, spacing=30., road_history=None,
-                 patrol_roads=None, n_jobs=-1):
+                 patrol_roads=None, n_jobs=-1, select_trees=None, select_fraction=1., fast=False):
     """Read local forecast inputs and write a completion manifest last."""
     if not 2 <= sample_target <= 20_000 or not np.isfinite(spacing) or spacing < 10:
         raise ValueError("Use 2–20,000 samples per cohort and a minimum spacing of at least 10 m.")
+    if select_trees is not None and select_trees < 1:
+        raise ValueError("--select-trees must be positive.")
+    if not 0 < select_fraction <= 1:
+        raise ValueError("--select-fraction must be in (0, 1].")
+    if fast:
+        sample_target = min(sample_target, 600)
+        select_trees = min(select_trees, 100) if select_trees else 75
     if n_jobs != -1 and n_jobs < 1:
         raise ValueError("Use --n-jobs -1 for automatic selection, or a positive number.")
     cores = joblib.cpu_count()
@@ -241,18 +248,26 @@ def run_forecast(inputs: Path, output: Path, *, sample_target=5000, spacing=30.,
     block_size, variogram = residual_block_size(training)
     with threadpool_limits(limits=min(workers, 2)):
         with measure("select_forest"):
-            params, cv = select_forest(training, block_size, n_jobs=workers)
-            three_params, three_cv = select_forest(three, block_size, n_jobs=workers)
+            selection = {"n_jobs": workers, "select_trees": select_trees,
+                         "select_fraction": select_fraction, "with_oof": True}
+            params, cv, main_oof = select_forest(training, block_size, **selection)
+            three_params, three_cv, three_oof = select_forest(three, block_size, **selection)
+            if fast:
+                params = {**params, "n_estimators": min(params["n_estimators"], 100)}
+                three_params = {**three_params, "n_estimators": min(three_params["n_estimators"], 100)}
+                main_oof = three_oof = None
         with measure("calibrate"):
-            calibrators = {MAIN: calibrate(training, block_size, params, area_rate, n_jobs=workers),
-                           THREE: calibrate(three, block_size, three_params, area_rate, n_jobs=workers)}
+            calibrators = {MAIN: calibrate(training, block_size, params, area_rate, n_jobs=workers, oof=main_oof),
+                           THREE: calibrate(three, block_size, three_params, area_rate, n_jobs=workers, oof=three_oof)}
         with measure("fit_primary"):
             models = {MAIN: (forest(params, n_jobs=workers).fit(training.x, training.y), None),
                       THREE: (forest(three_params, n_jobs=workers).fit(three.x, three.y), None)}
         with measure("fit_benchmarks"):
-            models.update(fit_benchmarks(training, names, params, n_jobs=workers))
+            if not fast:
+                models.update(fit_benchmarks(training, names, params, n_jobs=workers))
         with measure("block_sensitivity"):
-            sensitivity = block_sensitivity(training, params, n_jobs=workers)
+            sensitivity = ([{"block_m": size, "status": "skipped"} for size in (1000, 2000, 5000)]
+                           if fast else block_sensitivity(training, params, n_jobs=workers))
         cohorts, pooled, summary, details = _evaluate(inputs, profile, inside, geometry, roads, models, calibrators, dates)
         with measure("forecast_inference"):
             x, _, pixels, _, dates["2026"] = anchor_predictors(inputs, 2026, profile, inside, geometry, roads.get(2026))
@@ -358,6 +373,9 @@ def main():
     parser.add_argument("--road-history", type=Path, help="Opt in to dated OSM predictors via a snapshot manifest.")
     parser.add_argument("--patrol-roads", type=Path, help="Road layer for patrol distances only.")
     parser.add_argument("--n-jobs", type=int, default=-1, help="Random Forest workers (-1 chooses a capped automatic value).")
+    parser.add_argument("--select-trees", type=int, help="Cap trees per CV candidate (default: full candidate counts).")
+    parser.add_argument("--select-fraction", type=float, default=1., help="Fraction of each training fold used in candidate selection.")
+    parser.add_argument("--fast", action="store_true", help="Development preset with fewer samples and trees, and optional stages skipped.")
     args = parser.parse_args()
     logging.basicConfig(level=logging.INFO, format="%(levelname)s %(message)s")
     if args.output.exists() and any(args.output.iterdir()):
@@ -382,7 +400,9 @@ def main():
                     generate_demo(inputs)
                     roads = roads or inputs / "demo_road_history.json"
             report, manifest = run_forecast(inputs, args.output, sample_target=args.samples, spacing=args.spacing_m,
-                                            road_history=roads, patrol_roads=args.patrol_roads, n_jobs=args.n_jobs)
+                                            road_history=roads, patrol_roads=args.patrol_roads, n_jobs=args.n_jobs,
+                                            select_trees=args.select_trees, select_fraction=args.select_fraction,
+                                            fast=args.fast)
     except (EarthEngineSetupError, OSError, ValueError) as exc:
         parser.error(str(exc))
     finally:
