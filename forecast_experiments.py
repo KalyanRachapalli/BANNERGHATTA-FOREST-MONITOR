@@ -9,6 +9,7 @@ from sklearn.metrics import brier_score_loss
 
 from forecast_model import (
     CANDIDATES,
+    Samples,
     buffered_folds,
     crossfit,
     forest,
@@ -166,3 +167,25 @@ def calibration_cv(data, oof, block_size, area_rate):
     return {"status": "ok", "seconds": perf_counter() - started,
             "methods": {name: {**objective_summary(values), "brier_mean": float(np.mean([v["brier"] for v in values])),
                                "brier_std": float(np.std([v["brier"] for v in values]))} for name, values in rows.items()}}
+
+
+def score_variant(data, params, block_size, workers, *, folds=None):
+    started = perf_counter()
+    splits = buffered_folds(data, block_size) if folds is None else folds
+    if len(splits) < 2:
+        return {"status": "insufficient_spatial_folds", "seconds": perf_counter() - started}
+    _, _, rows = crossfit(forest(params, n_jobs=1), data, splits, fold_jobs=workers)
+    return {"status": "ok", **objective_summary(rows), "seconds": perf_counter() - started}
+
+
+def compare_features(data, names, groups, params, block_size, workers):
+    splits = buffered_folds(data, block_size)
+    extras = {name for group in groups.values() for name in group}
+    variants = {"base": extras, "all_extras": ()}
+    variants.update({f"without_{name}": group for name, group in groups.items()})
+    results = {}
+    for name, excluded in variants.items():
+        columns = [i for i, feature in enumerate(names) if feature not in excluded]
+        selected = Samples(data.x[:, columns], data.y, data.xy, data.horizon, data.anchor)
+        results[name] = score_variant(selected, params, block_size, workers, folds=splits)
+    return results
