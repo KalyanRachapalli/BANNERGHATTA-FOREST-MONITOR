@@ -255,7 +255,7 @@ def run_forecast(inputs: Path, output: Path, *, sample_target=5000, spacing=30.,
                  patrol_roads=None, n_jobs=-1, select_trees=None, select_fraction=1., fast=False,
                  skip_benchmarks=False, skip_block_sensitivity=False, eval_negative_fraction=1.,
                  persistence=False, built_prob_threshold=None, extra_features=False, neg_ratio=1, ensemble=False,
-                 refit_final=False):
+                 refit_final=False, _publish_manifest=True):
     """Read local forecast inputs and write a completion manifest last."""
     if neg_ratio < 1 or neg_ratio >= sample_target:
         raise ValueError("--neg-ratio must be positive and smaller than the sample target.")
@@ -461,7 +461,8 @@ def run_forecast(inputs: Path, output: Path, *, sample_target=5000, spacing=30.,
                 "artifacts": {str(path.relative_to(output)): _sha256(path)
                               for path in sorted(output.rglob("*")) if path.is_file()
                               and (path.parent == model_dir or path.name.startswith("forecast_") and path.suffix in {".tif", ".geojson"})}}
-    write_json(output / MANIFEST, manifest)
+    if _publish_manifest:
+        write_json(output / MANIFEST, manifest)
     return report, manifest
 
 
@@ -520,12 +521,14 @@ def main():
                                             skip_block_sensitivity=args.skip_block_sensitivity,
                                             eval_negative_fraction=args.eval_negative_fraction,
                                             persistence=args.persistent_labels, built_prob_threshold=args.built_prob_threshold,
-                                            extra_features=args.extra_features, neg_ratio=args.neg_ratio, ensemble=args.ensemble, refit_final=args.refit_final)
+                                            extra_features=args.extra_features, neg_ratio=args.neg_ratio, ensemble=args.ensemble, refit_final=args.refit_final,
+                                            _publish_manifest=False)
+        recorder.write(args.output)
+        write_json(args.output / MANIFEST, manifest)
     except (EarthEngineSetupError, OSError, ValueError) as exc:
         parser.error(str(exc))
     finally:
         _active.reset(token)
-    recorder.write(args.output)
     print(f"[{manifest['provenance']}] 2026–2029 forecast: {args.output.resolve()}")
     for row in report["cohorts"]:
         print(f"[{manifest['provenance']}] {row['cohort']} {json.dumps(_metrics_row(row['cohort'], MAIN, row['models'][MAIN], True))}")

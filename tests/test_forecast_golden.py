@@ -43,3 +43,26 @@ def test_tiny_synthetic_matches_saved_forecast(tmp_path):
         forecast = raster.read()
         assert np.array_equal(forecast == raster.nodata, reference["forecast"] == raster.nodata)
         np.testing.assert_allclose(forecast, reference["forecast"], rtol=1e-6, atol=1e-6)
+
+def test_cli_publishes_timing_before_manifest(tmp_path, monkeypatch):
+    import sys
+
+    import forecast_pipeline
+
+    def run(_inputs, output, *, _publish_manifest, **_kwargs):
+        assert not _publish_manifest
+        output.mkdir()
+        return {"cohorts": []}, {"provenance": "SYNTHETIC"}
+
+    write = forecast_pipeline.write_json
+
+    def check(path, payload):
+        assert path.name == forecast_pipeline.MANIFEST
+        assert (tmp_path / "run" / "stage_timings.json").is_file()
+        write(path, payload)
+
+    monkeypatch.setattr(sys, "argv", ["forecast_pipeline.py", "--mode", "precomputed",
+                                     "--inputs", str(tmp_path), "--output", str(tmp_path / "run")])
+    monkeypatch.setattr(forecast_pipeline, "run_forecast", run)
+    monkeypatch.setattr(forecast_pipeline, "write_json", check)
+    assert forecast_pipeline.main() == 0
