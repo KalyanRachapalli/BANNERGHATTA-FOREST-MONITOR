@@ -214,3 +214,31 @@ def compare_toa(data, params, block_size, workers):
     return {"control": score(data, folds=splits), "per_band_flags": per_band, "drop_toa": drop,
             "recency_weighted": score(data, folds=splits, weights=weights),
             "recency_half_life_years": 2, "toa_rows": int(data.toa[:, 0].sum())}
+
+
+def compare_labels(sample_rows, params, block_size, workers, *, probability_available):
+    variants = {"argmax": {}, "persistent": {"persistence": True}}
+    variants.update({f"probability_{threshold:.2f}": {"built_prob_threshold": threshold}
+                     for threshold in (.55, .70, .85)})
+    results = {}
+    for name, options in variants.items():
+        started = perf_counter()
+        if "built_prob_threshold" in options and not probability_available:
+            results[name] = {"status": "built_probability_band_missing"}
+            continue
+        try:
+            data, counts = sample_rows(**options)
+        except ValueError as error:
+            if str(error) != "No training cohorts contain both observed forest-to-built events and negatives.":
+                raise
+            results[name] = {"status": "no_usable_training_samples", "seconds": perf_counter() - started}
+            continue
+        results[name] = score_variant(data, params, block_size, workers)
+        results[name].update(
+            seconds=perf_counter() - started, observed=sum(row["observed"] for row in counts),
+            positives=sum(row["positives"] for row in counts),
+            label_changes={metric: sum(row.get(f"combined_{metric}", 0) for row in counts)
+                           for metric in ("changed", "excluded", "added")},
+        )
+    return {"variants": results, "test_label_rule": "argmax_endpoint",
+            "scope": "Each variant scores its own TRAIN labels; differences also reflect changed prevalence or target."}
