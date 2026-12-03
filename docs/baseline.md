@@ -79,3 +79,30 @@ Each top-area cell lists precision / capture / lift. Scores are from simulated d
 | pooled_pixel_periods | without_d_boundary | 0.092035 | 0.754808 | 0.189474 | 0.114308 / 0.185323 / 3.706183 | 0.115267 / 0.373756 / 3.737275 | 0.091580 / 0.593905 / 2.969300 |
 | pooled_pixel_periods | without_slope | 0.074958 | 0.734411 | 0.203120 | 0.092060 / 0.149254 / 2.984846 | 0.086306 / 0.279851 / 2.798293 | 0.085635 / 0.555348 / 2.776528 |
 | pooled_pixel_periods | without_hist_loss_rate | 0.091711 | 0.753383 | 0.188275 | 0.107787 / 0.174751 / 3.494757 | 0.116801 / 0.378731 / 3.787023 | 0.091389 / 0.592662 / 2.963081 |
+
+## Phase 1 comparison
+
+The same command ran after Phase 1 with a new output directory, `.cache/phase1`. Candidate counts and evaluation coverage were unchanged. Each row is one elapsed-time observation, so run-to-run variation can affect the sizes of the differences.
+
+| Stage | Baseline (s) | Phase 1 (s) | Seconds saved |
+|---|---:|---:|---:|
+| data_acquisition | 0.369 | 0.454 | -0.085 |
+| validation | 0.113 | 0.424 | -0.310 |
+| train_samples | 0.408 | 0.502 | -0.094 |
+| select_forest | 40.964 | 45.227 | -4.263 |
+| calibrate | 15.064 | 0.006 | +15.058 |
+| fit_primary | 5.155 | 5.668 | -0.513 |
+| fit_benchmarks | 23.971 | 26.139 | -2.168 |
+| block_sensitivity | 8.301 | 9.640 | -1.339 |
+| evaluate | 5.048 | 5.700 | -0.652 |
+| forecast_inference | 0.418 | 0.527 | -0.109 |
+| raster_writing | 0.021 | 0.038 | -0.018 |
+| zone_writing | 0.063 | 0.075 | -0.013 |
+| other | 0.728 | 0.842 | -0.113 |
+| **Total** | **100.624** | **95.241** | **+5.383** |
+
+The default run was **5.3% shorter**. Reusing the winning candidate's full CV predictions avoided repeated calibration fits. Some stages ran slower in this measurement. The annual cache is relevant to a live rerun and was tested only with mocked exports.
+
+Across the 48 TEST/pooled metric rows, the largest absolute change was **2.78 × 10⁻¹⁷** in Brier score. PR-AUC, ROC-AUC, precision, capture and lift matched exactly. The sampled arrays passed `np.allclose` at zero tolerance, the training digest matched, and both GeoTIFFs had identical raster values. GeoTIFF bytes may differ because compression settings changed.
+
+A final default run after Phase 2 took **97.199 s**. It again matched all 48 metric rows within **2.78 × 10⁻¹⁷**, both raster arrays exactly, and the baseline manifest schema and training sample digest. The final timing breakdown includes a separate zone serialization stage.
