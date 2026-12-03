@@ -18,6 +18,8 @@ from forecast_data import BUILT, BUILT_PROB_BAND, NODATA, TREE, annual_path
 TRAIN = tuple((year, year + horizon) for year in range(2016, 2021)
               for horizon in (1, 2, 3) if year + horizon <= 2021)
 TEST = ((2021, 2024), (2022, 2025), (2023, 2026))
+REFIT = tuple((year, year + horizon) for year in range(2016, 2026)
+              for horizon in (1, 2, 3) if year + horizon <= 2026)
 DISTANCE_LIMIT = 20_000
 FEATURES = ("d_edge", "d_built", "d_boundary", "slope", "elevation", "aspect_sin", "aspect_cos",
             "hist_loss_rate", "ndvi", "nbr", "bsi", "ndvi_trend", "ndvi_std", "nbr_trend",
@@ -30,12 +32,13 @@ EXTRA_FEATURES = (*(f"built_fraction_{size}m" for size in NEIGHBORHOODS),
                   "ndvi_slope_last_3", "ndvi_declines_last_3", "anchor_toa")
 
 
-def read_roads(path: Path | None):
+def read_roads(path: Path | None, *, require_refit=False):
     if path is None:
         return {}
     data = json.loads(path.read_text(encoding="utf-8"))
     roads = {}
-    for year in (2016, 2017, 2018, 2019, 2020, 2021, 2022, 2023, 2026):
+    anchors = range(2016, 2027) if require_refit else (*range(2016, 2024), 2026)
+    for year in anchors:
         if str(year) not in data:
             raise ValueError(f"Dated OSM snapshots need a verified file for anchor year {year}.")
         entry = data[str(year)]

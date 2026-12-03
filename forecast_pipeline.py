@@ -37,9 +37,11 @@ from forecast_data import (
 from forecast_features import (
     EXTRA_FEATURES,
     FEATURES,
+    REFIT,
     TEST,
     TRAIN,
     anchor_predictors,
+    feature_dates,
     labeled_outcomes,
     read_roads,
     thin_sample,
@@ -83,11 +85,14 @@ def _write_csv(path, rows):
 
 @timed("train_samples")
 def _train_samples(root, profile, inside, geometry, roads, sample_target, spacing, *,
-                   persistence=False, built_prob_threshold=None, extra_features=False, neg_ratio=1):
+                   persistence=False, built_prob_threshold=None, extra_features=False, neg_ratio=1,
+                   cohorts=TRAIN, outcome_cutoff=2021):
+    if any(end > outcome_cutoff for _, end in cohorts):
+        raise ValueError("Sample outcomes must not extend beyond their explicit training cutoff.")
     arrays, counts, dates = [], [], {}
     feature_options = {"extra_features": True} if extra_features else {}
     by_anchor = {}
-    for anchor, end in TRAIN:
+    for anchor, end in cohorts:
         by_anchor.setdefault(anchor, []).append(end)
     horizon_col = FEATURES.index("horizon_years")
     for anchor, endpoints in sorted(by_anchor.items()):
@@ -96,7 +101,7 @@ def _train_samples(root, profile, inside, geometry, roads, sample_target, spacin
             label_counts = {}
             eligible, endpoint_labels, _ = labeled_outcomes(
                 root, end, pixels, persistence=persistence, built_prob_threshold=built_prob_threshold,
-                outcome_cutoff=2021, diagnostics=label_counts if persistence or built_prob_threshold is not None else None,
+                outcome_cutoff=outcome_cutoff, diagnostics=label_counts if persistence or built_prob_threshold is not None else None,
             )
             horizon = end - anchor
             labelled = np.flatnonzero(eligible)
@@ -234,10 +239,23 @@ def _write_raster(path, profile, bands, descriptions, provenance, cache_key):
                            CACHE_KEY=cache_key, DISCLAIMER=DISCLAIMER)
 
 
+def _three_year_area_rate(counts):
+    rows = [row for row in counts if row["horizon"] == 3]
+    return sum(row["positives"] for row in rows) / max(1, sum(row["observed"] for row in rows))
+
+
+def _sample_digest(training):
+    digest = hashlib.sha256()
+    for array in (training.x, training.y, training.xy, training.horizon):
+        digest.update(array.tobytes())
+    return digest.hexdigest()
+
+
 def run_forecast(inputs: Path, output: Path, *, sample_target=5000, spacing=30., road_history=None,
                  patrol_roads=None, n_jobs=-1, select_trees=None, select_fraction=1., fast=False,
                  skip_benchmarks=False, skip_block_sensitivity=False, eval_negative_fraction=1.,
-                 persistence=False, built_prob_threshold=None, extra_features=False, neg_ratio=1, ensemble=False):
+                 persistence=False, built_prob_threshold=None, extra_features=False, neg_ratio=1, ensemble=False,
+                 refit_final=False):
     """Read local forecast inputs and write a completion manifest last."""
     if neg_ratio < 1 or neg_ratio >= sample_target:
         raise ValueError("--neg-ratio must be positive and smaller than the sample target.")
@@ -265,7 +283,8 @@ def run_forecast(inputs: Path, output: Path, *, sample_target=5000, spacing=30.,
     skip_benchmarks = skip_benchmarks or fast
     skip_block_sensitivity = skip_block_sensitivity or fast
     execution = {"n_jobs": workers, "fast": fast, "select_trees": select_trees, "select_fraction": select_fraction,
-                 "ensemble": ensemble, "neg_ratio": neg_ratio, "extra_features": extra_features, "persistent_labels": persistence, "built_prob_threshold": built_prob_threshold,
+                 "forecast_model": "refit_through_2026" if refit_final else MAIN,
+                 "evaluation_model": MAIN, "ensemble": ensemble, "neg_ratio": neg_ratio, "extra_features": extra_features, "persistent_labels": persistence, "built_prob_threshold": built_prob_threshold,
                  "eval_negative_fraction": eval_negative_fraction, "benchmarks": "skipped" if skip_benchmarks else "completed",
                  "block_sensitivity": "skipped" if skip_block_sensitivity else "completed"}
     LOGGER.info("Random Forest workers: %s", workers)
@@ -278,7 +297,7 @@ def run_forecast(inputs: Path, output: Path, *, sample_target=5000, spacing=30.,
     with measure("validation"):
         source, profile, inside, geometry, official, health = validate_inputs(inputs)
         provenance = source["provenance"]
-        roads = read_roads(road_history)
+        roads = read_roads(road_history, require_refit=refit_final)
         if patrol_roads is None and roads:
             patrol_roads = roads[2026][1]
         if patrol_roads is None and (inputs / "osm_roads.geojson").is_file():
@@ -288,8 +307,7 @@ def run_forecast(inputs: Path, output: Path, *, sample_target=5000, spacing=30.,
                                             persistence=persistence, built_prob_threshold=built_prob_threshold,
                                             extra_features=extra_features, neg_ratio=neg_ratio)
     three = training.subset(training.horizon == 3)
-    three_rows = [row for row in counts if row["horizon"] == 3]
-    area_rate = sum(row["positives"] for row in three_rows) / max(1, sum(row["observed"] for row in three_rows))
+    area_rate = _three_year_area_rate(counts)
     block_size, variogram = residual_block_size(training)
     with threadpool_limits(limits=min(workers, 2)):
         with measure("select_forest"):
@@ -328,17 +346,6 @@ def run_forecast(inputs: Path, output: Path, *, sample_target=5000, spacing=30.,
                            if skip_block_sensitivity else block_sensitivity(training, params, n_jobs=workers))
         cohorts, pooled, summary, details = _evaluate(inputs, profile, inside, geometry, roads, models, calibrators, dates,
                                                        negative_fraction=eval_negative_fraction, extra_features=extra_features)
-        with measure("forecast_inference"):
-            x, _, pixels, _, dates["2026"] = anchor_predictors(inputs, 2026, profile, inside, geometry, roads.get(2026),
-                                                                            extra_features=extra_features)
-            if not len(x):
-                raise ValueError("The 2026 composite contains no eligible standing forest.")
-            x[:, FEATURES.index("horizon_years")] = 3
-            primary = models[MAIN][0]
-            raw, spread = predict(primary, x, variance=True)
-            probability = calibrators[MAIN].apply(raw)
-    with measure("forecast_inference"):
-        percentile = (rankdata(probability, method="average") - .5) / len(probability) * 100
 
     input_files = [inputs / "forecast_inputs.json", inputs / "aoi_boundaries.geojson",
                    *(annual_path(inputs, y) for y in YEARS)]
@@ -347,24 +354,24 @@ def run_forecast(inputs: Path, output: Path, *, sample_target=5000, spacing=30.,
     if patrol_roads:
         input_files.append(patrol_roads)
     input_hashes = {str(file.resolve()): _sha256(file) for file in set(input_files)}
-    data_hash = hashlib.sha256()
-    for array in (training.x, training.y, training.xy, training.horizon):
-        data_hash.update(array.tobytes())
+    training_digest = _sample_digest(training)
     versions = {"scikit_learn": sklearn.__version__, "numpy": np.__version__}
     config = {"schema": SCHEMA, "provenance": provenance, "train": TRAIN, "test": TEST, "inference": [2026, 2029],
               "seed": SEED, "sample_target_per_cohort": sample_target, "min_spacing_m": spacing, "feature_names": names,
               "selected_parameters": params, "three_year_only_parameters": three_params,
               "block_size_m": block_size, "buffer_gap_m": block_size / 2,
-              "training_data_sha256": data_hash.hexdigest(), "versions": versions,
+              "training_data_sha256": training_digest, "versions": versions,
               "input_hashes": input_hashes, "official_esz_mask_applied": official,
               "patrol_road_source": str(patrol_roads) if patrol_roads else None,
               "dated_osm_as_of": {str(y): day for y, (day, _) in roads.items()}}
-    cache_key = hashlib.sha256(json.dumps(config, sort_keys=True).encode()).hexdigest()
+    key_inputs = dict(config)
+    if refit_final:
+        key_inputs["forecast_refit_cohorts"] = REFIT
+    cache_key = hashlib.sha256(json.dumps(key_inputs, sort_keys=True).encode()).hexdigest()
     config["cache_key"] = cache_key
-    with atomic_path(model_dir / "forecast_rf.joblib") as temporary:
-        joblib.dump({"estimator": primary, "calibration": asdict(calibrators[MAIN]), "metadata": config}, temporary, compress=3)
-    write_json(model_dir / "forecast_model_metadata.json", config)
-    report = {**config, "execution": execution, "calibration": {key: asdict(value) for key, value in calibrators.items()},
+    primary = models[MAIN][0]
+    dates["2026"] = feature_dates(2026, roads[2026][0] if roads else None, extra_features=extra_features)
+    report = {**config, "execution": dict(execution), "calibration": {key: asdict(value) for key, value in calibrators.items()},
               "target": "Dynamic World standing trees at anchor to observed built class at endpoint",
               "metrics_scope": ("Full observed endpoint area per cohort." if eval_negative_fraction == 1 else
                                 "Area metrics estimated using stratified inverse-probability weights.")
@@ -400,6 +407,40 @@ def run_forecast(inputs: Path, output: Path, *, sample_target=5000, spacing=30.,
          "pr_auc_delta_option_1_plus_3": row["pr_auc_delta"], "top_10_capture_delta_option_1_plus_3": row["top_10_capture_delta"]}
         for row in comparison for name, option in ((MAIN, "option_1_plus_3"), (THREE, "option_1"))])
 
+    # All reported TEST scores were written above, before a possible production refit.
+    # The frozen refit uses later outcomes and therefore has no held-out TEST metrics.
+    forecast_calibration = calibrators[MAIN]
+    estimator_metadata = dict(config)
+    with threadpool_limits(limits=min(workers, 2)):
+        if refit_final:
+            with measure("refit_final"):
+                refit_data, refit_counts, _ = _train_samples(
+                    inputs, profile, inside, geometry, roads, sample_target, spacing,
+                    persistence=persistence, built_prob_threshold=built_prob_threshold,
+                    extra_features=extra_features, neg_ratio=neg_ratio, cohorts=REFIT, outcome_cutoff=2026,
+                )
+                forecast_calibration = calibrate(refit_data, block_size, params, _three_year_area_rate(refit_counts),
+                                                 n_jobs=workers)
+                primary = forest(params, n_jobs=workers).fit(refit_data.x, refit_data.y)
+                refit_metadata = {"cohorts": REFIT, "outcome_cutoff": 2026, "held_out_metrics": None,
+                                  "training_data_sha256": _sample_digest(refit_data),
+                                  "training_samples": len(refit_data.y)}
+                execution["refit"] = refit_metadata
+                estimator_metadata["refit"] = refit_metadata
+        with measure("forecast_inference"):
+            x, _, pixels, _, _ = anchor_predictors(inputs, 2026, profile, inside, geometry, roads.get(2026),
+                                                   extra_features=extra_features)
+            if not len(x):
+                raise ValueError("The 2026 composite contains no eligible standing forest.")
+            x[:, FEATURES.index("horizon_years")] = 3
+            raw, spread = predict(primary, x, variance=True)
+            probability = forecast_calibration.apply(raw)
+            percentile = (rankdata(probability, method="average") - .5) / len(probability) * 100
+    with atomic_path(model_dir / "forecast_rf.joblib") as temporary:
+        joblib.dump({"estimator": primary, "calibration": asdict(forecast_calibration), "metadata": estimator_metadata},
+                    temporary, compress=3)
+    write_json(model_dir / "forecast_model_metadata.json", estimator_metadata)
+
     grid_shape = (profile["height"], profile["width"])
     def raster(values):
         grid = np.full(grid_shape, NODATA, dtype="float32")
@@ -411,7 +452,7 @@ def run_forecast(inputs: Path, output: Path, *, sample_target=5000, spacing=30.,
     _write_raster(output / "forecast_3yr_uncertainty.tif", profile, (raster(spread),),
                   ("tree_probability_variance",), provenance, cache_key)
     zones = _zones(profile, pixels, probability, percentile, spread, geometry, patrol_roads, provenance)
-    with atomic_path(output / "forecast_patrol_zones.geojson") as temporary:
+    with measure("zone_serialization"), atomic_path(output / "forecast_patrol_zones.geojson") as temporary:
         zones.to_file(temporary, driver="GeoJSON", index=False)
     stats = {"execution": execution, "standing_forest_ha": len(probability) * .01, "high_risk_ha": float((percentile >= 90).sum() * .01),
              "high_priority_zones": int((zones["tier"] == "High Risk").sum()) if not zones.empty else 0,
@@ -447,6 +488,7 @@ def main():
     parser.add_argument("--extra-features", action="store_true", help="Add spatial neighborhoods, recent NDVI trends and the anchor reflectance source.")
     parser.add_argument("--neg-ratio", type=int, default=1, help="Negatives per positive after spatial thinning (default 1).")
     parser.add_argument("--ensemble", action="store_true", help="Evaluate a calibrated RF+HGB probability average.")
+    parser.add_argument("--refit-final", action="store_true", help="Refit the forecast estimator with outcomes through 2026 after writing the clean TEST reports.")
     args = parser.parse_args()
     logging.basicConfig(level=logging.INFO, format="%(levelname)s %(message)s")
     if args.output.exists() and any(args.output.iterdir()):
@@ -478,7 +520,7 @@ def main():
                                             skip_block_sensitivity=args.skip_block_sensitivity,
                                             eval_negative_fraction=args.eval_negative_fraction,
                                             persistence=args.persistent_labels, built_prob_threshold=args.built_prob_threshold,
-                                            extra_features=args.extra_features, neg_ratio=args.neg_ratio, ensemble=args.ensemble)
+                                            extra_features=args.extra_features, neg_ratio=args.neg_ratio, ensemble=args.ensemble, refit_final=args.refit_final)
     except (EarthEngineSetupError, OSError, ValueError) as exc:
         parser.error(str(exc))
     finally:

@@ -92,6 +92,8 @@ def _forecast_tab(root, manifest, report):
     st.write("This map ranks standing forest by estimated chance of conversion to built land by 2029. "
              "Compare rank with the probability and tree disagreement before choosing patrol locations.")
     stats = manifest["stats"]
+    if stats.get("execution", {}).get("forecast_model") == "refit_through_2026":
+        st.caption("The map uses a forecast refit with outcomes through 2026. Held-out scores and driver importance use the separate model fitted through 2021.")
     left, zones, confidence, boundary = st.columns(4)
     left.metric("High-Risk Standing Forest (ha)", f"{stats['high_risk_ha']:,.1f}")
     zones.metric("Top Priority Patrol Zones", f"{stats['high_priority_zones']:,}")
