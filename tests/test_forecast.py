@@ -144,3 +144,41 @@ def test_chunked_inference_matches_tree_probability_matrix():
         mean, variance = predict(model, x, batch=batch, variance=True)
         np.testing.assert_allclose(mean, votes.mean(axis=0), rtol=0, atol=1e-12)
         np.testing.assert_allclose(variance, votes.var(axis=0), rtol=0, atol=1e-12)
+
+def test_export_cache_reuses_download_and_invalidates_on_changed_key_or_corruption(tmp_path, monkeypatch):
+    from dataclasses import replace
+    from unittest.mock import Mock
+
+    from shapely.geometry import box
+
+    import forecast_data
+    from config import PipelineSettings
+    from synthetic_data import artifact_bundle
+
+    settings = PipelineSettings(cache_dir=tmp_path / "cache", scale_meters=10)
+    geometry = box(77.5, 12.7, 77.6, 12.8)
+    key = forecast_data._export_key(2016, geometry, geometry.bounds, settings)
+    changed = forecast_data._export_key(2016, geometry, geometry.bounds, replace(settings, scale_meters=20))
+    assert changed != key
+    assert forecast_data._export_key(2017, geometry, geometry.bounds, settings) != key
+
+    year = Mock(return_value=("image", {"sr_scenes": 4}))
+    def download(_ee, _image, _bounds, _region, bundle, _settings, **_kwargs):
+        bundle.stack_path.parent.mkdir(parents=True, exist_ok=True)
+        bundle.stack_path.write_bytes(b"mock raster")
+
+    monkeypatch.setattr(forecast_data, "_export_year", year)
+    export = Mock(side_effect=download)
+    monkeypatch.setattr(forecast_data, "_export_tiled_stack", export)
+    first = artifact_bundle(tmp_path / "first")
+    second = artifact_bundle(tmp_path / "second")
+    result = forecast_data._export_cached_year(None, None, geometry.bounds, 2016, None, first, settings, key)
+    assert result == {"sr_scenes": 4}
+    assert forecast_data._export_cached_year(None, None, geometry.bounds, 2016, None, second, settings, key) == result
+    assert year.call_count == export.call_count == 1
+    assert second.stack_path.read_bytes() == b"mock raster"
+    forecast_data._export_cached_year(None, None, geometry.bounds, 2016, None, second, settings, changed)
+    assert export.call_count == 2
+    (settings.cache_dir / "forecast_downloads" / f"2016-{key}" / "annual_2016.tif").write_bytes(b"corrupt")
+    forecast_data._export_cached_year(None, None, geometry.bounds, 2016, None, second, settings, key)
+    assert export.call_count == 3

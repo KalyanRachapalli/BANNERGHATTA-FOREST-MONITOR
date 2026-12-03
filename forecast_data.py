@@ -1,8 +1,10 @@
 """Read and export the separate 2016–2026 forecast inputs."""
 from __future__ import annotations
 
+import hashlib
 import json
 import logging
+import shutil
 from dataclasses import replace
 from pathlib import Path
 
@@ -24,6 +26,7 @@ from gee_pipeline import (
 from synthetic_data import artifact_bundle
 
 SCHEMA = "bannerghatta-forecast-1"
+EXPORT_RECIPE = "forecast-annual-v1"  # Bump when compositing, masks or sources change.
 YEARS = range(2016, 2027)
 BANDS = ("red", "nir", "swir1", "swir2", "blue", "elevation_m", "slope_deg", "aspect_deg",
          "toa_fallback", "land_cover", "prior_year_rain_anomaly")
@@ -76,6 +79,45 @@ def _export_year(ee, region, year, climatology):
     return result.clip(region).toFloat(), {"sr_scenes": sr_count, "matched_toa_scenes": toa_count}
 
 
+def _export_key(year, geometry, bounds, settings, bands=BANDS):
+    contract = {"recipe": EXPORT_RECIPE, "year": year, "geometry": geometry.normalize().wkb_hex,
+                "bounds": list(bounds), "scale": settings.scale_meters, "crs": settings.target_crs,
+                "tile_size": settings.tile_size_meters, "nodata": settings.nodata, "bands": bands}
+    return hashlib.sha256(json.dumps(contract, sort_keys=True).encode()).hexdigest()
+
+
+def _file_digest(path):
+    with path.open("rb") as stream:
+        return hashlib.file_digest(stream, "sha256").hexdigest()
+
+
+def _export_cached_year(ee, region, bounds, year, climatology, year_bundle, settings, key):
+    cache = settings.cache_dir / "forecast_downloads" / f"{year}-{key}"
+    saved = cache / f"annual_{year}.tif"
+    metadata = cache / "export.json"
+    try:
+        receipt = json.loads(metadata.read_text(encoding="utf-8"))
+        if receipt["key"] == key:
+            with atomic_path(year_bundle.stack_path) as temporary:
+                shutil.copyfile(saved, temporary)
+                if _file_digest(temporary) != receipt["sha256"]:
+                    raise ValueError("Cached raster digest differs from its receipt.")
+            LOGGER.info("Forecast input year %s reused from download cache", year)
+            return receipt["counts"]
+    except (OSError, ValueError, KeyError):
+        pass
+
+    image, counts = _export_year(ee, region, year, climatology)
+    _export_tiled_stack(ee, image, bounds, region, year_bundle, settings,
+                        band_descriptions=BANDS, reflectance_band_count=5)
+    with atomic_path(saved) as temporary:
+        shutil.copyfile(year_bundle.stack_path, temporary)
+        digest = _file_digest(temporary)
+    write_json(metadata, {"key": key, "sha256": digest, "counts": counts})
+    LOGGER.info("Forecast input year %s exported", year)
+    return counts
+
+
 def acquire_live_inputs(root: Path, settings: PipelineSettings) -> None:
     """Download native 10 m forecast sidecars without rebuilding Part 1."""
     settings = replace(settings, scale_meters=10, nodata=NODATA)
@@ -83,19 +125,19 @@ def acquire_live_inputs(root: Path, settings: PipelineSettings) -> None:
     ee = initialise_earth_engine(settings.gee_project_id)
     bundle = artifact_bundle(root)
     _, region, bounds = _load_boundaries(ee, settings, bundle)
-    if settings.official_esz_path and "official_esz_boundary" not in set(gpd.read_file(bundle.boundaries_path)["name"]):
+    boundaries = gpd.read_file(bundle.boundaries_path)
+    if settings.official_esz_path and "official_esz_boundary" not in set(boundaries["name"]):
         raise ValueError("The supplied official ESZ did not pass validation.")
     climatology = (ee.ImageCollection("UCSB-CHG/CHIRPS/DAILY")
                    .filterDate("1981-01-01", "2011-01-01").mean().multiply(365.2425))
     series = root / "forecast_annual"
     series.mkdir(exist_ok=True)
     counts = {}
+    geometry = boundaries.loc[boundaries["name"] != "park_boundary", "geometry"].union_all()
     for year in YEARS:
-        image, counts[str(year)] = _export_year(ee, region, year, climatology)
         year_bundle = replace(bundle, directory=series / str(year), stack_path=series / f"annual_{year}.tif")
-        _export_tiled_stack(ee, image, bounds, region, year_bundle, settings,
-                            band_descriptions=BANDS, reflectance_band_count=5)
-        LOGGER.info("Forecast input year %s exported", year)
+        key = _export_key(year, geometry, bounds, settings)
+        counts[str(year)] = _export_cached_year(ee, region, bounds, year, climatology, year_bundle, settings, key)
     _fetch_roads(bundle, bounds)  # Current roads are used only for patrol distances.
     write_json(root / "forecast_inputs.json", {"schema": SCHEMA, "provenance": "REAL",
                "sources": ["COPERNICUS/S2_SR_HARMONIZED", "COPERNICUS/S2_HARMONIZED",
