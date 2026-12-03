@@ -104,3 +104,30 @@ def test_forecast_tabs_open_without_running_historical_pipeline(completed_demo, 
     assert {widget.label for widget in app.download_button} >= {"GeoJSON", "KML", "GPX", "1-Page PDF Patrol Brief"}
     next(widget for widget in app.radio if widget.label == "Map layer").set_value("Risk × uncertainty").run(timeout=30)
     assert not app.exception and not app.error
+
+def test_training_reuses_anchor_features_without_changing_matrices(tmp_path, monkeypatch):
+    from collections import Counter
+
+    import forecast_pipeline
+    from forecast_features import FEATURES, labeled_outcomes
+    from forecast_model import SEED
+
+    generate_demo(tmp_path)
+    _, profile, inside, geometry, _, _ = validate_inputs(tmp_path)
+    calls = []
+
+    def track(*args):
+        calls.append(args[1])
+        return anchor_predictors(*args)
+
+    monkeypatch.setattr(forecast_pipeline, "anchor_predictors", track)
+    actual, _, _ = forecast_pipeline._train_samples(tmp_path, profile, inside, geometry, {}, 100, 30)
+    expected = []
+    for start, end in TRAIN:
+        features, xy, pixels, _, _ = anchor_predictors(tmp_path, start, profile, inside, geometry)
+        valid, labels, _ = labeled_outcomes(tmp_path, end, pixels)
+        features[:, FEATURES.index("horizon_years")] = end - start
+        chosen = thin_sample(labels[valid], xy[valid], 100, 30, SEED + start * 10 + end - start)
+        expected.append(features[valid][chosen])
+    assert Counter(calls) == Counter({start: 1 for start, _ in TRAIN})
+    assert np.allclose(actual.x, np.concatenate(expected), rtol=0, atol=0)

@@ -77,25 +77,29 @@ def _write_csv(path, rows):
 @timed("train_samples")
 def _train_samples(root, profile, inside, geometry, roads, sample_target, spacing):
     arrays, counts, dates = [], [], {}
-    for anchor in sorted({anchor for anchor, _ in TRAIN}):
+    by_anchor = {}
+    for anchor, end in TRAIN:
+        by_anchor.setdefault(anchor, []).append(end)
+    horizon_col = FEATURES.index("horizon_years")
+    for anchor, endpoints in sorted(by_anchor.items()):
         x, xy, pixels, _, dates[str(anchor)] = anchor_predictors(root, anchor, profile, inside, geometry, roads.get(anchor))
-        for start, end in TRAIN:
-            if start != anchor:
-                continue
+        for end in endpoints:
             eligible, endpoint_labels, _ = labeled_outcomes(root, end, pixels)
-            horizon = end - start
-            x[:, FEATURES.index("horizon_years")] = horizon
+            horizon = end - anchor
             labelled = np.flatnonzero(eligible)
             y = endpoint_labels[eligible]
-            chosen = labelled[thin_sample(y, xy[eligible], sample_target, spacing, SEED + start * 10 + horizon)]
+            chosen = labelled[thin_sample(y, xy[eligible], sample_target, spacing, SEED + anchor * 10 + horizon)]
             if not len(chosen):
-                LOGGER.warning("Cohort %s–%s has no usable samples from both classes.", start, end)
-            counts.append({"anchor": start, "endpoint": end, "horizon": horizon, "forest_pixels": len(x),
+                LOGGER.warning("Cohort %s to %s has no usable samples from both classes.", anchor, end)
+            counts.append({"anchor": anchor, "endpoint": end, "horizon": horizon, "forest_pixels": len(x),
                            "observed": len(y), "positives": int(y.sum()), "sampled": len(chosen),
                            "sampled_positives": len(chosen) // 2, "sampled_negatives": len(chosen) // 2,
                            "positive_fraction": float(y.mean()) if len(y) else None,
                            "sampled_positive_fraction": .5 if len(chosen) else None})
-            arrays.append(Samples(x[chosen], endpoint_labels[chosen],
+            # Share the per-anchor float32 matrix. Set the horizon only on selected rows.
+            sample_x = x[chosen]
+            sample_x[:, horizon_col] = horizon
+            arrays.append(Samples(sample_x, endpoint_labels[chosen],
                                   xy[chosen], np.full(len(chosen), horizon, dtype="uint8")))
     if not sum(row["sampled"] for row in counts):
         raise ValueError("No training cohorts contain both observed forest-to-built events and negatives.")
