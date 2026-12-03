@@ -9,6 +9,7 @@ import logging
 import os
 from dataclasses import asdict
 from pathlib import Path
+from time import perf_counter
 
 import geopandas as gpd
 import joblib
@@ -34,7 +35,7 @@ from forecast_data import (
     validate_inputs,
     write_json,
 )
-from forecast_experiments import temporal_cv
+from forecast_experiments import drop_cohort_duplicates, duplicate_counts, temporal_cv
 from forecast_features import (
     EXTRA_FEATURES,
     FEATURES,
@@ -60,6 +61,7 @@ from forecast_model import (
     forest,
     hgb_classifier,
     model_metrics,
+    objective_summary,
     predict,
     predict_comparisons,
     residual_block_size,
@@ -270,9 +272,8 @@ def _validate_options(sample_target, spacing, neg_ratio, built_prob_threshold, e
         raise ValueError("--select-trees must be positive.")
     if not 0 < select_fraction <= 1:
         raise ValueError("--select-fraction must be in (0, 1].")
-    if fast:
-        if neg_ratio >= min(sample_target, 600):
-            raise ValueError("--neg-ratio must be smaller than the fast sample target.")
+    if fast and neg_ratio >= min(sample_target, 600):
+        raise ValueError("--neg-ratio must be smaller than the fast sample target.")
     if n_jobs != -1 and n_jobs < 1:
         raise ValueError("Use --n-jobs -1 for automatic selection, or a positive number.")
 
@@ -281,7 +282,7 @@ def run_forecast(inputs: Path, output: Path, *, sample_target=5000, spacing=30.,
                  patrol_roads=None, n_jobs=-1, select_trees=None, select_fraction=1., fast=False,
                  skip_benchmarks=False, skip_block_sensitivity=False, eval_negative_fraction=1.,
                  persistence=False, built_prob_threshold=None, extra_features=False, neg_ratio=1, ensemble=False,
-                 refit_final=False, halving=False, ablation_trees=None, skip_ablations=False, temporal_study=False, _publish_manifest=True):
+                 refit_final=False, halving=False, ablation_trees=None, skip_ablations=False, temporal_study=False, cross_cohort_spacing=False, _publish_manifest=True):
     """Read local forecast inputs and write a completion manifest last."""
     _validate_options(sample_target, spacing, neg_ratio, built_prob_threshold, eval_negative_fraction,
                       select_trees, select_fraction, fast, n_jobs, ablation_trees)
@@ -295,7 +296,7 @@ def run_forecast(inputs: Path, output: Path, *, sample_target=5000, spacing=30.,
     cv_workers = min(6, max(1, cores - 1)) if n_jobs == -1 else workers
     skip_benchmarks = skip_benchmarks or fast
     skip_block_sensitivity = skip_block_sensitivity or fast
-    execution = {"n_jobs": workers, "requested_n_jobs": n_jobs, "cv_workers": cv_workers, "halving": halving, "temporal_cv": temporal_study,
+    execution = {"n_jobs": workers, "requested_n_jobs": n_jobs, "cv_workers": cv_workers, "halving": halving, "temporal_cv": temporal_study, "cross_cohort_spacing": cross_cohort_spacing,
                  "training_label_rule": {"endpoint": "built_probability" if built_prob_threshold is not None else "argmax",
                                          "threshold": built_prob_threshold, "require_persistence": persistence},
                  "test_label_rule": "argmax_endpoint", "fast": fast, "select_trees": select_trees, "select_fraction": select_fraction,
@@ -324,6 +325,11 @@ def run_forecast(inputs: Path, output: Path, *, sample_target=5000, spacing=30.,
     training, counts, dates = _train_samples(inputs, profile, inside, geometry, roads, sample_target, spacing,
                                             persistence=persistence, built_prob_threshold=built_prob_threshold,
                                             extra_features=extra_features, neg_ratio=neg_ratio)
+    duplicate_report = {"before": duplicate_counts(training)}
+    unfiltered_training = training
+    if cross_cohort_spacing:
+        training, counts = drop_cohort_duplicates(training, counts, neg_ratio)
+    duplicate_report["after"] = duplicate_counts(training)
     three = training.subset(training.horizon == 3)
     area_rate = _three_year_area_rate(counts)
     preferred, variogram = residual_block_size(training)
@@ -353,6 +359,16 @@ def run_forecast(inputs: Path, output: Path, *, sample_target=5000, spacing=30.,
                                              skip_ablations=skip_ablations))
         spatial_cv = {MAIN: cv, THREE: three_cv}
         experiments = {}
+        if cross_cohort_spacing:
+            with measure("cross_cohort_spacing"):
+                started = perf_counter()
+                folds = buffered_folds(unfiltered_training, block_size)
+                if folds:
+                    _, _, original = crossfit(forest(params, n_jobs=workers), unfiltered_training, folds)
+                    _, _, deduplicated = crossfit(forest(params, n_jobs=workers), training, buffered_folds(training, block_size))
+                    experiments["cross_cohort_spacing"] = {"before": objective_summary(original),
+                                                            "after": objective_summary(deduplicated),
+                                                            "seconds": perf_counter() - started}
         if temporal_study:
             with measure("temporal_cv"):
                 experiments["temporal_cv"] = {MAIN: temporal_cv(training, block_size, cv_workers, fast),
@@ -405,7 +421,7 @@ def run_forecast(inputs: Path, output: Path, *, sample_target=5000, spacing=30.,
               "metrics_scope": ("Full observed endpoint area per cohort." if eval_negative_fraction == 1 else
                                 "Area metrics estimated using stratified inverse-probability weights.")
                                + " Pooled values count pixel-periods, including repeated places.",
-              "training_cohorts": counts, "feature_periods": dates, "variogram": variogram,
+              "training_cohorts": counts, "training_duplicates": duplicate_report, "feature_periods": dates, "variogram": variogram,
               "spatial_cv": spatial_cv, "cohorts": cohorts,
               "pooled": pooled, "block_size_sensitivity": sensitivity, **details,
               "comparisons_unavailable": [] if roads else ["d_road_only", "without_d_road"],
@@ -450,6 +466,8 @@ def run_forecast(inputs: Path, output: Path, *, sample_target=5000, spacing=30.,
                     persistence=persistence, built_prob_threshold=built_prob_threshold,
                     extra_features=extra_features, neg_ratio=neg_ratio, cohorts=REFIT, outcome_cutoff=2026,
                 )
+                if cross_cohort_spacing:
+                    refit_data, refit_counts = drop_cohort_duplicates(refit_data, refit_counts, neg_ratio)
                 forecast_calibration = calibrate(refit_data, block_size, params, _three_year_area_rate(refit_counts),
                                                  n_jobs=workers)
                 primary = forest(params, n_jobs=workers).fit(refit_data.x, refit_data.y)
@@ -525,6 +543,8 @@ def main():
     parser.add_argument("--ablation-trees", type=int, help="Override the number of trees in each feature-removal forest.")
     parser.add_argument("--skip-ablations", action="store_true", help="Skip the feature-removal forests.")
     parser.add_argument("--temporal-cv", action="store_true", help="Report TRAIN-only forward-chaining validation with a one-year embargo.")
+    parser.add_argument("--cross-cohort-spacing", action="store_true",
+                        help="Keep each exact coordinate once across cohorts while preserving each retained class ratio.")
     args = parser.parse_args()
     logging.basicConfig(level=logging.INFO, format="%(levelname)s %(message)s")
     if args.output.exists() and any(args.output.iterdir()):
@@ -564,7 +584,7 @@ def main():
                                             persistence=args.persistent_labels, built_prob_threshold=args.built_prob_threshold,
                                             extra_features=args.extra_features, neg_ratio=args.neg_ratio, ensemble=args.ensemble, refit_final=args.refit_final, halving=args.halving,
                                             ablation_trees=args.ablation_trees, skip_ablations=args.skip_ablations,
-                                            temporal_study=args.temporal_cv, _publish_manifest=False)
+                                            temporal_study=args.temporal_cv, cross_cohort_spacing=args.cross_cohort_spacing, _publish_manifest=False)
         recorder.write(args.output)
         write_json(args.output / MANIFEST, manifest)
     except (EarthEngineSetupError, OSError, ValueError) as exc:

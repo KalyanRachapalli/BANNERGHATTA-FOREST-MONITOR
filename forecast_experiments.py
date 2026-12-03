@@ -44,3 +44,32 @@ def temporal_cv(data, block_size, workers, fast=False):
     return {"status": "ok", "gap_years": 1, "params": params, **objective_summary(rows),
             "matched_spatial": spatial,
             "seconds": perf_counter() - start}
+
+def duplicate_counts(data):
+    _, counts = np.unique(data.xy, axis=0, return_counts=True)
+    return {"rows": len(data.y), "unique_pixels": len(counts),
+            "pixels_in_multiple_cohorts": int((counts > 1).sum()),
+            "duplicate_rows": int(np.maximum(0, counts - 1).sum())}
+
+
+def drop_cohort_duplicates(data, counts, negative_ratio):
+    """Keep an exact pixel at most once, in existing cohort order."""
+    offset = 0
+    seen = set()
+    retained = []
+    revised = []
+    for cohort in counts:
+        end = offset + cohort["sampled"]
+        negatives, positives = [], []
+        for index in range(offset, end):
+            if tuple(data.xy[index]) not in seen:
+                (positives if data.y[index] else negatives).append(index)
+        target = min(len(positives), len(negatives) // negative_ratio)
+        keep = negatives[:target * negative_ratio] + positives[:target]
+        seen.update(tuple(data.xy[index]) for index in keep)
+        retained.extend(keep)
+        revised.append({**cohort, "sampled": len(keep), "sampled_positives": target,
+                        "sampled_negatives": len(keep) - target, "duplicate_filter_removed": end - offset - len(keep),
+                        "sampled_positive_fraction": target / len(keep) if keep else None})
+        offset = end
+    return data.subset(np.asarray(retained, dtype=int)), revised
