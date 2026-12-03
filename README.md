@@ -1,8 +1,8 @@
 # Satellite-Based Forest Encroachment Screening & Relative Susceptibility Rank Mapping for Bannerghatta National Park
 
-This Python application screens paired Sentinel-2 dry-season composites for **Vegetation Loss / Land-Cover Change** and produces a **relative susceptibility rank** map. Its spatial model ranks screening-flagged change better than random under spatial cross-validation, measured against labels created by the screening rules. It is decision support, not a legal determination or validated future forecast.
+**Part 1** of this Python application screens paired Sentinel-2 dry-season composites for **Vegetation Loss / Land-Cover Change** and produces a **relative susceptibility rank** map. Its spatial model ranks screening-flagged change better than random under spatial cross-validation, measured against labels created by the screening rules. It is decision support, not a legal determination or validated future forecast.
 
-## What it produces
+## What Part 1 produces
 
 - `aoi_stack.tif`: aligned 8-band float32 EPSG:32643 raster stack.
 - `aoi_boundaries.geojson`: park boundary plus the **5 km Analytical Buffer (ESZ Proxy)**.
@@ -17,6 +17,42 @@ This Python application screens paired Sentinel-2 dry-season composites for **Ve
 - screening GeoJSON layers, an empirical 0–100 relative percentile-rank GeoTIFF (not probability), high-zone GeoJSON, a saved Random Forest plus metadata, spatial-validation metrics, and feature-importance JSON/CSV.
 - Dashboard downloads for vegetation-loss candidates, new built-up candidates, high-susceptibility zones, and a per-polygon CSV summary. Patrol zones also include centroid distance to the current OSM roads and the analytical-buffer edge, with KML polygons, GPX centroid waypoints, and a one-page PDF brief for field review.
 - Usable imagery coverage, measured within the analytical buffer using pixels with all six reflectance bands valid across both seasonal periods. Masked pixels are **unknown**, not evidence of no change.
+
+## Part 2 · Three-year forecast for 2026–2029
+
+The forecast uses its own CLI and files. It estimates the probability of a standing-forest pixel converting to the satellite-derived built class within three years. The accuracy tab reports performance against this satellite label in three later periods. Field review is needed to establish cause, legal status and whether a forecast location calls for action.
+
+Run the offline check and open the dashboard (PowerShell, from the repository):
+
+```powershell
+python verify_pipeline.py --mode synthetic --scale 30 --forecast --output .cache/forecast-verification
+$env:BANNERGHATTA_FORECAST_DIR = (Resolve-Path .cache/forecast-verification/forecast_3yr).Path
+python -m streamlit run app.py
+```
+
+**SYNTHETIC DATA** is shown on each forecast tab for the simulated results. The forecast works without a Part 1 run. Once Part 1 is loaded, its four tabs appear alongside the three new tabs. A path can also be entered in **Forecast results folder**.
+
+Run the live workflow with a registered Earth Engine project and an empty output directory:
+
+```powershell
+earthengine authenticate
+$env:GEE_PROJECT_ID = "your-earth-engine-project-id"
+python forecast_pipeline.py --mode live --output .cache/forecast-2026-2029 --samples 5000 --spacing-m 30
+```
+
+Append `--official-esz <path-to-official-ESZ.geojson>` to apply the validated official mask. The default is the 5 km proxy. Live ingestion writes 11 January–April raster files on an aligned 10 m grid in `inputs/forecast_annual/`. The SWIR bands, terrain and rainfall retain the effective resolution of their sources. Native 10 m land-cover data come from Dynamic World. Sentinel-2 SR is preferred and cloud-masked TOA fills only 2016–2018 gaps. The forecast manifest lists annual coverage and reflectance health.
+
+To repeat training offline with a downloaded Part 2 input bundle:
+
+```powershell
+python forecast_pipeline.py --mode precomputed --inputs .cache/forecast-2026-2029/inputs --output .cache/forecast-retrained --samples 5000 --spacing-m 30
+```
+
+A Part 2 bundle contains `forecast_inputs.json`, `aoi_boundaries.geojson`, and all 11 `forecast_annual/annual_YYYY.tif` files with the named bands defined in `forecast_data.py`. The repository's tiny real COG fixture verifies the Part 1 ingestion and reflectance contract. It covers one observation and cannot substitute for the 11-year forecast bundle.
+
+Dated historical OSM predictors are opt-in. Pass `--road-history road_history.json` with an object keyed by anchor year. Each entry has an `as_of` date from January to April of that same year and a path to a snapshot resolved relative to the manifest. Include 2016–2023 and 2026. A recorded date is an assertion about when each snapshot was observed and should be checked before use. A run with those snapshots reports a road-only baseline and a road-exclusion ablation. Use `--patrol-roads roads.geojson` for optional road distances in the field table and exports. Otherwise the live bundle's current OSM file, when available, serves this display purpose.
+
+The completed run publishes `forecast_manifest.json` last. `forecast_3yr_2026_2029.tif` has calibrated conversion probability in band 1 and percentile risk rank in band 2. `forecast_3yr_uncertainty.tif` contains raw tree probability variance. The model directory contains the fitted estimator, calibration parameters, input and sample digests, held-out metrics and curves, spatial CV and 1/2/5 km sensitivity, TOA strata, and the 3-year-only comparison. The new artifacts use the separate `bannerghatta-forecast-1` schema.
 
 ## Setup
 

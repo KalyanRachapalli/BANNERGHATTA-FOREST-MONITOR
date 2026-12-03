@@ -39,3 +39,12 @@ def assert_features_precede_t0(features: Iterable[Mapping[str, str | None]], t0:
             raise ValueError(f"Invalid period for feature {feature['name']}.")
         if end >= cutoff:
             raise ValueError(f"Feature {feature['name']} ends {end}, which is not strictly before t0 {cutoff}.")
+
+
+def assert_forecast_cohorts(train: Iterable[tuple[int, int]], test: Iterable[tuple[int, int]],
+                            cutoff_year: int) -> None:
+    """Prevent outcomes after the temporal cutoff from reaching model selection."""
+    if any(not (1 <= end - start <= 3 and end <= cutoff_year) for start, end in train):
+        raise ValueError("Training outcomes must end at or before the temporal cutoff.")
+    if any(not (start >= cutoff_year and end - start == 3) for start, end in test):
+        raise ValueError("Holdout cohorts must start at or after the cutoff and span three years.")

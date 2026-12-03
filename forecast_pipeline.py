@@ -1,0 +1,366 @@
+"""Train, evaluate and publish the separate 2026–2029 forecast artifact set."""
+from __future__ import annotations
+
+import argparse
+import csv
+import hashlib
+import json
+import logging
+import os
+from dataclasses import asdict
+from pathlib import Path
+
+import geopandas as gpd
+import joblib
+import numpy as np
+import pandas as pd
+import rasterio
+import sklearn
+from rasterio.features import shapes
+from scipy.stats import rankdata
+from shapely.geometry import shape
+from threadpoolctl import threadpool_limits
+
+from atomic_io import atomic_path
+from config import PipelineSettings
+from feature_policy import assert_forecast_cohorts
+from forecast_data import (
+    NODATA,
+    SCHEMA,
+    YEARS,
+    acquire_live_inputs,
+    annual_path,
+    generate_demo,
+    validate_inputs,
+    write_json,
+)
+from forecast_features import (
+    FEATURES,
+    TEST,
+    TRAIN,
+    anchor_predictors,
+    labeled_outcomes,
+    read_roads,
+    thin_sample,
+)
+from forecast_model import (
+    SEED,
+    Samples,
+    block_sensitivity,
+    calibrate,
+    fit_benchmarks,
+    forest,
+    model_metrics,
+    predict,
+    residual_block_size,
+    select_forest,
+)
+from gee_pipeline import EarthEngineSetupError
+from run_metadata import _sha256
+
+LOGGER = logging.getLogger(__name__)
+DISCLAIMER = "Verify on the ground before action. Probabilities estimate the satellite-derived forest-to-built conversion proxy."
+MAIN = "multi_horizon_rf"
+THREE = "three_year_only_rf"
+MANIFEST = "forecast_manifest.json"
+
+
+def _write_csv(path, rows):
+    fields = list(dict.fromkeys(key for row in rows for key in row))
+    with atomic_path(path) as temporary, temporary.open("w", encoding="utf-8", newline="") as stream:
+        writer = csv.DictWriter(stream, fieldnames=fields)
+        writer.writeheader()
+        writer.writerows(rows)
+
+
+def _train_samples(root, profile, inside, geometry, roads, sample_target, spacing):
+    arrays, counts, dates = [], [], {}
+    for anchor in sorted({anchor for anchor, _ in TRAIN}):
+        x, xy, pixels, _, dates[str(anchor)] = anchor_predictors(root, anchor, profile, inside, geometry, roads.get(anchor))
+        for start, end in TRAIN:
+            if start != anchor:
+                continue
+            eligible, endpoint_labels, _ = labeled_outcomes(root, end, pixels)
+            horizon = end - start
+            x[:, FEATURES.index("horizon_years")] = horizon
+            labelled = np.flatnonzero(eligible)
+            y = endpoint_labels[eligible]
+            chosen = labelled[thin_sample(y, xy[eligible], sample_target, spacing, SEED + start * 10 + horizon)]
+            if not len(chosen):
+                LOGGER.warning("Cohort %s–%s has no usable samples from both classes.", start, end)
+            counts.append({"anchor": start, "endpoint": end, "horizon": horizon, "forest_pixels": len(x),
+                           "observed": len(y), "positives": int(y.sum()), "sampled": len(chosen),
+                           "sampled_positives": len(chosen) // 2, "sampled_negatives": len(chosen) // 2,
+                           "positive_fraction": float(y.mean()) if len(y) else None,
+                           "sampled_positive_fraction": .5 if len(chosen) else None})
+            arrays.append(Samples(x[chosen], endpoint_labels[chosen],
+                                  xy[chosen], np.full(len(chosen), horizon, dtype="uint8")))
+    if not sum(row["sampled"] for row in counts):
+        raise ValueError("No training cohorts contain both observed forest-to-built events and negatives.")
+    return Samples(*(np.concatenate([getattr(data, name) for data in arrays]) for name in ("x", "y", "xy", "horizon"))), counts, dates
+
+
+def _evaluate(root, profile, inside, geometry, roads, models, calibration, dates):
+    cohorts, summary, details = [], [], {"gain_lift": [], "reliability": [], "toa_fallback": []}
+    pooled = {name: ([], []) for name in models}
+    for anchor, end in TEST:
+        label = f"{anchor}->{end}"
+        x, _, pixels, toa, dates[str(anchor)] = anchor_predictors(root, anchor, profile, inside, geometry, roads.get(anchor))
+        observed, labels, endpoint_toa = labeled_outcomes(root, end, pixels)
+        x = x[observed]
+        x[:, FEATURES.index("horizon_years")] = 3
+        y = labels[observed]
+        fallback = (toa | endpoint_toa)[observed]
+        record = {"cohort": label, "standing_forest_pixels": len(labels), "observed_endpoint_pixels": len(y), "models": {}}
+        for name, (model, columns) in models.items():
+            probabilities, _ = predict(model, x, columns)
+            if name in calibration:
+                probabilities = calibration[name].apply(probabilities)
+            pooled[name][0].append(y)
+            pooled[name][1].append(probabilities.astype("float32"))
+            metrics = model_metrics(y, probabilities, curves=name in calibration)
+            record["models"][name] = metrics
+            summary.append(_metrics_row(label, name, metrics, name in calibration))
+            for curve in ("gain_lift", "reliability"):
+                details[curve].extend({"cohort": label, "model": name, **row} for row in metrics.get(curve, []))
+            if name == MAIN:
+                for flag, stratum in ((False, "sr_only"), (True, "any_toa_in_predictors_or_endpoint")):
+                    metrics = model_metrics(y[fallback == flag], probabilities[fallback == flag])
+                    details["toa_fallback"].append({"stratum": stratum, **_metrics_row(label, name, metrics, True)})
+        cohorts.append(record)
+    pooled_scores = {}
+    for name, (truth, scores) in pooled.items():
+        metrics = model_metrics(np.concatenate(truth), np.concatenate(scores), curves=name in calibration)
+        pooled_scores[name] = metrics
+        summary.append(_metrics_row("pooled_pixel_periods", name, metrics, name in calibration))
+        for curve in ("gain_lift", "reliability"):
+            details[curve].extend({"cohort": "pooled_pixel_periods", "model": name, **row}
+                                  for row in metrics.get(curve, []))
+    return cohorts, pooled_scores, summary, details
+
+
+def _metrics_row(cohort, model, metrics, calibrated):
+    row = {"cohort": cohort, "model": model, "calibrated": calibrated}
+    row.update({key: metrics.get(key) for key in ("status", "pixels", "positives", "area_ha", "event_rate",
+                                                  "pr_auc", "roc_auc", "brier_score")})
+    for k, values in metrics.get("top_area", {}).items():
+        for name in ("precision", "capture", "lift"):
+            row[f"{name}_top_{k}"] = values[name]
+    return row
+
+
+def _zones(profile, pixels, probability, percentile, uncertainty, geometry, roads_path, provenance):
+    """Summarize actual high/medium forest pixels in 250 m patrol cells."""
+    ro, co = pixels
+    n_cols = (profile["width"] + 24) // 25
+    cell = (ro // 25) * n_cols + co // 25
+    tier = np.where(percentile >= 90, 2, np.where(percentile >= 80, 1, 0))
+    include = tier > 0
+    ids = (cell * 2 + tier).astype("int32")
+    frame = pd.DataFrame({"id": ids[include], "mean_rank": percentile[include],
+                          "mean_probability": probability[include], "mean_uncertainty": uncertainty[include]})
+    # Polygonize the selected forest cells, excluding nodata and lower-tier pixels.
+    grid = np.zeros((profile["height"], profile["width"]), dtype="int32")
+    grid[ro[include], co[include]] = ids[include]
+    records = [{"id": int(key), "geometry": shape(geom)}
+               for geom, key in shapes(grid, mask=grid > 0, transform=profile["transform"])]
+    if not records:
+        return gpd.GeoDataFrame(geometry=[], crs=4326)
+    polygons = gpd.GeoDataFrame(records, crs=profile["crs"]).dissolve(by="id")
+    grouped = frame.groupby("id")
+    polygons = polygons.join(grouped.mean())
+    polygons["area_ha"] = grouped.size() * .01
+    polygons["tier"] = np.where(polygons.index % 2 == 0, "High Risk", "Medium Risk")
+    points = polygons.geometry.representative_point()
+    polygons["analysis_boundary_distance_m"] = points.distance(geometry.boundary)
+    if roads_path:
+        roads_geometry = gpd.read_file(roads_path).to_crs(profile["crs"]).geometry.union_all()
+        polygons["nearest_road_distance_m"] = points.distance(roads_geometry) if not roads_geometry.is_empty else None
+    else:
+        polygons["nearest_road_distance_m"] = None
+    gps = points.to_crs(4326)
+    polygons["latitude"], polygons["longitude"] = gps.y, gps.x
+    polygons["provenance"] = provenance
+    polygons["disclaimer"] = DISCLAIMER
+    polygons = polygons.sort_values("mean_rank", ascending=False).to_crs(4326).reset_index(drop=True)
+    polygons.insert(0, "priority", np.arange(1, len(polygons) + 1))
+    return polygons
+
+
+def _write_raster(path, profile, bands, descriptions, provenance, cache_key):
+    profile = dict(profile, count=len(bands), dtype="float32", nodata=NODATA, compress="deflate",
+                   tiled=True, blockxsize=128, blockysize=128)
+    with atomic_path(path) as temporary, rasterio.open(temporary, "w", **profile) as target:
+        for index, (array, label) in enumerate(zip(bands, descriptions, strict=True), 1):
+            target.write(array.astype("float32", copy=False), index)
+            target.set_band_description(index, label)
+        target.update_tags(FORECAST_SCHEMA=SCHEMA, DATA_PROVENANCE=provenance, BASELINE="2026", ENDPOINT="2029",
+                           CACHE_KEY=cache_key, DISCLAIMER=DISCLAIMER)
+
+
+def run_forecast(inputs: Path, output: Path, *, sample_target=5000, spacing=30., road_history=None, patrol_roads=None):
+    """Read local forecast inputs and write a completion manifest last."""
+    if not 2 <= sample_target <= 20_000 or not np.isfinite(spacing) or spacing < 10:
+        raise ValueError("Use 2–20,000 samples per cohort and a minimum spacing of at least 10 m.")
+    if (output / MANIFEST).exists():
+        raise ValueError(f"Forecast output already exists at {output}. Choose a new output folder.")
+    output.mkdir(parents=True, exist_ok=True)
+    model_dir = output / "model"
+    model_dir.mkdir(exist_ok=True)
+    assert_forecast_cohorts(TRAIN, TEST, 2021)
+    source, profile, inside, geometry, official, health = validate_inputs(inputs)
+    provenance = source["provenance"]
+    roads = read_roads(road_history)
+    if patrol_roads is None and roads:
+        patrol_roads = roads[2026][1]
+    if patrol_roads is None and (inputs / "osm_roads.geojson").is_file():
+        patrol_roads = inputs / "osm_roads.geojson"
+    names = (*FEATURES, "d_road") if roads else FEATURES
+    training, counts, dates = _train_samples(inputs, profile, inside, geometry, roads, sample_target, spacing)
+    three = training.subset(training.horizon == 3)
+    three_rows = [row for row in counts if row["horizon"] == 3]
+    area_rate = sum(row["positives"] for row in three_rows) / max(1, sum(row["observed"] for row in three_rows))
+    block_size, variogram = residual_block_size(training)
+    with threadpool_limits(limits=2):
+        params, cv = select_forest(training, block_size)
+        three_params, three_cv = select_forest(three, block_size)
+        calibrators = {MAIN: calibrate(training, block_size, params, area_rate),
+                       THREE: calibrate(three, block_size, three_params, area_rate)}
+        models = {MAIN: (forest(params).fit(training.x, training.y), None),
+                  THREE: (forest(three_params).fit(three.x, three.y), None)}
+        models.update(fit_benchmarks(training, names, params))
+        sensitivity = block_sensitivity(training, params)
+        cohorts, pooled, summary, details = _evaluate(inputs, profile, inside, geometry, roads, models, calibrators, dates)
+        x, _, pixels, _, dates["2026"] = anchor_predictors(inputs, 2026, profile, inside, geometry, roads.get(2026))
+        if not len(x):
+            raise ValueError("The 2026 composite contains no eligible standing forest.")
+        x[:, FEATURES.index("horizon_years")] = 3
+        primary = models[MAIN][0]
+        raw, spread = predict(primary, x, variance=True)
+        probability = calibrators[MAIN].apply(raw)
+    percentile = (rankdata(probability, method="average") - .5) / len(probability) * 100
+
+    input_files = [inputs / "forecast_inputs.json", inputs / "aoi_boundaries.geojson",
+                   *(annual_path(inputs, y) for y in YEARS)]
+    if road_history:
+        input_files.extend([road_history, *(file for _, file in roads.values())])
+    if patrol_roads:
+        input_files.append(patrol_roads)
+    input_hashes = {str(file.resolve()): _sha256(file) for file in set(input_files)}
+    data_hash = hashlib.sha256()
+    for array in (training.x, training.y, training.xy, training.horizon):
+        data_hash.update(array.tobytes())
+    versions = {"scikit_learn": sklearn.__version__, "numpy": np.__version__}
+    config = {"schema": SCHEMA, "provenance": provenance, "train": TRAIN, "test": TEST, "inference": [2026, 2029],
+              "seed": SEED, "sample_target_per_cohort": sample_target, "min_spacing_m": spacing, "feature_names": names,
+              "selected_parameters": params, "three_year_only_parameters": three_params,
+              "block_size_m": block_size, "buffer_gap_m": block_size / 2,
+              "training_data_sha256": data_hash.hexdigest(), "versions": versions,
+              "input_hashes": input_hashes, "official_esz_mask_applied": official,
+              "patrol_road_source": str(patrol_roads) if patrol_roads else None,
+              "dated_osm_as_of": {str(y): day for y, (day, _) in roads.items()}}
+    cache_key = hashlib.sha256(json.dumps(config, sort_keys=True).encode()).hexdigest()
+    config["cache_key"] = cache_key
+    with atomic_path(model_dir / "forecast_rf.joblib") as temporary:
+        joblib.dump({"estimator": primary, "calibration": asdict(calibrators[MAIN]), "metadata": config}, temporary, compress=3)
+    write_json(model_dir / "forecast_model_metadata.json", config)
+    report = {**config, "calibration": {key: asdict(value) for key, value in calibrators.items()},
+              "target": "Dynamic World standing trees at anchor to observed built class at endpoint",
+              "metrics_scope": "Full observed endpoint area per cohort. Pooled values count pixel-periods, including repeated places.",
+              "training_cohorts": counts, "feature_periods": dates, "variogram": variogram,
+              "spatial_cv": {MAIN: cv, THREE: three_cv}, "cohorts": cohorts,
+              "pooled": pooled, "block_size_sensitivity": sensitivity, **details,
+              "comparisons_unavailable": [] if roads else ["d_road_only", "without_d_road"],
+              "driver_importance": {name: float(value) for name, value in zip(names, primary.feature_importances_, strict=True)}}
+    write_json(model_dir / "forecast_evaluation.json", report)
+    for filename, rows in (("forecast_evaluation", summary), ("forecast_training_cohorts", counts), *details.items()):
+        _write_csv(model_dir / (filename + ".csv"), [{"provenance": provenance, **row} for row in rows])
+    sensitivity_rows = []
+    for row in sensitivity:
+        values = _metrics_row("training_spatial_oof", MAIN, row.get("metrics", {"status": row["status"]}), False)
+        intervals = row.get("cluster_bootstrap_ci95") or {}
+        sensitivity_rows.append({"provenance": provenance, "block_m": row["block_m"], **values,
+                                 **{f"{metric}_ci95": str(value) for metric, value in intervals.items()}})
+    _write_csv(model_dir / "block_size_sensitivity.csv", sensitivity_rows)
+    def difference(a, b):
+        return a - b if a is not None and b is not None else None
+
+    comparison = []
+    for cohort, results in [(row["cohort"], row["models"]) for row in cohorts] + [("pooled_pixel_periods", pooled)]:
+        multi, baseline = results[MAIN], results[THREE]
+        comparison.append({"provenance": provenance, "cohort": cohort, "option_1_plus_3": multi,
+                           "option_1": baseline, "pr_auc_delta": difference(multi.get("pr_auc"), baseline.get("pr_auc")),
+                           "top_10_capture_delta": difference(multi.get("top_area", {}).get("10", {}).get("capture"),
+                                                              baseline.get("top_area", {}).get("10", {}).get("capture"))})
+    write_json(model_dir / "horizon_comparison.json", comparison)
+    _write_csv(model_dir / "horizon_comparison.csv", [
+        {"provenance": row["provenance"], **_metrics_row(row["cohort"], name, row[option], True),
+         "pr_auc_delta_option_1_plus_3": row["pr_auc_delta"], "top_10_capture_delta_option_1_plus_3": row["top_10_capture_delta"]}
+        for row in comparison for name, option in ((MAIN, "option_1_plus_3"), (THREE, "option_1"))])
+
+    grid_shape = (profile["height"], profile["width"])
+    def raster(values):
+        grid = np.full(grid_shape, NODATA, dtype="float32")
+        grid[pixels] = values
+        return grid
+
+    _write_raster(output / "forecast_3yr_2026_2029.tif", profile, (raster(probability), raster(percentile)),
+                  ("calibrated_conversion_probability", "forecast_risk_percentile"), provenance, cache_key)
+    _write_raster(output / "forecast_3yr_uncertainty.tif", profile, (raster(spread),),
+                  ("tree_probability_variance",), provenance, cache_key)
+    zones = _zones(profile, pixels, probability, percentile, spread, geometry, patrol_roads, provenance)
+    with atomic_path(output / "forecast_patrol_zones.geojson") as temporary:
+        zones.to_file(temporary, driver="GeoJSON", index=False)
+    stats = {"standing_forest_ha": len(probability) * .01, "high_risk_ha": float((percentile >= 90).sum() * .01),
+             "high_priority_zones": int((zones["tier"] == "High Risk").sum()) if not zones.empty else 0,
+             "average_tree_agreement": float(np.mean(1 - 2 * np.sqrt(spread)))}
+    manifest = {**config, "input_sources": source, "annual_health": health, "stats": stats, "disclaimer": DISCLAIMER,
+                "artifacts": {str(path.relative_to(output)): _sha256(path)
+                              for path in sorted(output.rglob("*")) if path.is_file()
+                              and (path.parent == model_dir or path.name.startswith("forecast_") and path.suffix in {".tif", ".geojson"})}}
+    write_json(output / MANIFEST, manifest)
+    return report, manifest
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--mode", choices=("live", "precomputed", "synthetic"), required=True)
+    parser.add_argument("--inputs", type=Path, help="Forecast input bundle, required in precomputed mode.")
+    parser.add_argument("--output", type=Path, required=True)
+    parser.add_argument("--samples", type=int, default=5000)
+    parser.add_argument("--spacing-m", type=float, default=30)
+    parser.add_argument("--official-esz", type=Path, help="Official ESZ GeoJSON for a live download.")
+    parser.add_argument("--road-history", type=Path, help="Opt in to dated OSM predictors via a snapshot manifest.")
+    parser.add_argument("--patrol-roads", type=Path, help="Road layer for patrol distances only.")
+    args = parser.parse_args()
+    logging.basicConfig(level=logging.INFO, format="%(levelname)s %(message)s")
+    if args.output.exists() and any(args.output.iterdir()):
+        parser.error("Use a new or empty --output directory.")
+    if args.mode == "precomputed" and args.inputs is None:
+        parser.error("--mode precomputed requires --inputs.")
+    if args.mode != "precomputed" and args.inputs:
+        parser.error("--inputs is only valid in precomputed mode.")
+    if args.mode != "live" and args.official_esz:
+        parser.error("For precomputed mode the analysis boundary must be part of the bundle.")
+    inputs = args.inputs or args.output / "inputs"
+    roads = args.road_history
+    try:
+        if args.mode == "live":
+            acquire_live_inputs(inputs, PipelineSettings(gee_project_id=os.environ.get("GEE_PROJECT_ID", ""),
+                                                         official_esz_path=args.official_esz))
+        elif args.mode == "synthetic":
+            generate_demo(inputs)
+            roads = roads or inputs / "demo_road_history.json"
+        report, manifest = run_forecast(inputs, args.output, sample_target=args.samples, spacing=args.spacing_m,
+                                        road_history=roads, patrol_roads=args.patrol_roads)
+    except (EarthEngineSetupError, OSError, ValueError) as exc:
+        parser.error(str(exc))
+    print(f"[{manifest['provenance']}] 2026–2029 forecast: {args.output.resolve()}")
+    for row in report["cohorts"]:
+        print(f"[{manifest['provenance']}] {row['cohort']} {json.dumps(_metrics_row(row['cohort'], MAIN, row['models'][MAIN], True))}")
+    print(f"Forecast manifest: {(args.output / MANIFEST).resolve()}")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

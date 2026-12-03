@@ -1,6 +1,6 @@
-# Model card: Bannerghatta change screening and relative susceptibility
+# Model card: Bannerghatta screening and three-year forecast
 
-## Purpose and limits
+## Part 1 · Historical screening and relative susceptibility
 
 This project screens satellite imagery for vegetation-loss and built-up change candidates and assigns a **relative susceptibility rank** for field-review prioritization. Spatial CV shows the rank orders screening-flagged change better than random against labels created by the screening rules. This is not independent change-map accuracy, a legal finding, a calibrated probability, or a validated future forecast. The five-kilometre analysis buffer is a proxy for the ESZ; no official ESZ GeoJSON has been supplied for the current outputs.
 
@@ -55,3 +55,18 @@ Spatial estimators are stored as `random_forest.joblib`, `vegetation_loss_model.
 - `FIRMS_MAP_KEY` is needed to execute the real FIRMS join. B12/dNBR remains unavailable for bundles that do not contain B12.
 - Temporal skill needs more eligible transitions and independent temporal reference labels; the current held-out result is near random.
 - Synthetic runs are strictly offline software checks and must never be reported as Bannerghatta findings.
+
+
+## Part 2 · Three-year forecast for 2026–2029
+
+**Target and population.** At each anchor, the model selects standing trees in Dynamic World where the January–April composite is usable. Each land-cover classification requires at least three cloud-masked observations and a winning mean class probability of at least 0.5. Water, crops and other non-tree classes are outside the baseline domain. An eligible forest pixel whose observed endpoint class is built is a positive. This captures a satellite-derived proxy for new built land and can miss other forms of forest loss or encroachment. Tree cover can include plantations and classification errors. Missing or low-confidence pixels remain unknown.
+
+**Temporal separation.** The 12 training transitions span horizons of one, two and three years and end by 2021. All three-year outcomes for 2021→2024, 2022→2025 and 2023→2026 are held out of fitting, model selection and calibration. The 2021 dry-season image can serve as a training endpoint and a test baseline. The held-out metric unit is an observed baseline-forest pixel in a period. Some places recur across cohorts. The final model scores 2026 standing forest at horizon three.
+
+**Features.** The anchor's January–April measurements supply NDVI, NBR and BSI levels, forest-edge and built-land distances. The previous five available annual composites supply spectral slopes and standard deviations, number of observed seasons and prior tree-to-non-tree transition rate. The loss-rate value –1 marks unavailable history and zero represents the absence of observed loss when earlier transitions are available. The 2016 anchor necessarily has no earlier composite in this bundle. CHIRPS uses the prior calendar year relative to the 1981–2010 baseline. NASADEM provides slope, elevation and circular aspect. The analysis boundary supplies a distance feature with an ablation. A road predictor requires dated January–April OSM snapshots for every anchor. Current OpenStreetMap data can supply field distances. The date policy rejects predictors ending on or after May 1 of the anchor year.
+
+**Fitting and calibration.** Training cohorts are balanced and thinned by Euclidean distance, with up to 20,000 samples each. Model selection compares Random Forest configurations from 200 to 500 trees on train-only repeated spatial GroupKFold, with half-block purging. The block size comes from a training residual semivariogram and can fall back to a feasible size when blocks are scarce. The selection objective averages fold PR-AUC and capture in the top 10% of validation samples. Platt scaling fits three-year out-of-fold scores and applies a prior-odds correction using the observed three-year training area event rate. This assumes a stable relationship between the ranked features and the proxy event and can be miscalibrated under regional or temporal shift.
+
+**Evaluation.** Each test cohort reports PR-AUC (average precision), ROC-AUC, Brier score, precision and capture at the top 5%, 10% and 20% of observed standing-forest area, gain/lift and reliability. The comparisons cover horizon models, histogram gradient boosting, logistic regression, distance-only models and feature ablations. Benchmark Brier scores for raw, uncalibrated comparators have a different interpretation from the calibrated RF outputs. Training spatial sensitivity at 1/2/5 km includes a cluster bootstrap where there are usable buffered blocks. Fallback strata identify whether any feature or endpoint reflectance came from TOA. These strata are descriptive. Reported tree variance measures ensemble disagreement. It does not estimate a field-verified confidence interval.
+
+**Evidence available.** The verified Part 2 verifier uses synthetic inputs. It exercises the complete engineering path with simulated observations. The local real GeoTIFF COG is an ingestion fixture and cannot validate these three test periods. Fresh Earth Engine execution and real held-out accuracy have yet to be measured. Refer to the per-run provenance flag and inspect real cohort performance, calibration and ground evidence before operational use.

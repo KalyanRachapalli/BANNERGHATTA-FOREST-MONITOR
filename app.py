@@ -40,6 +40,8 @@ from field_exports import (
     zones_to_gpx,
     zones_to_kml,
 )
+from forecast_ui import TAB_NAMES as FORECAST_TABS
+from forecast_ui import render_forecast_tabs
 from gee_pipeline import EarthEngineSetupError, seasonal_offset_days
 from run_metadata import (
     add_csv_provenance,
@@ -563,6 +565,7 @@ def main() -> None:
         active_run_directory = Path(active_run[2]).parent.parent
         if not all(path.is_file() for path in _required_run_artifacts(active_run_directory)):
             st.warning("Saved run artifacts are missing. Select Run analysis to repair or rebuild explicitly.")
+            render_forecast_tabs()
             return
     if run_requested:
         try:
@@ -575,14 +578,17 @@ def main() -> None:
             st.session_state[state_key] = (state_hash, bundle, probability_path, metrics, importance, screening)
         except EarthEngineSetupError as exc:
             st.error(str(exc))
+            render_forecast_tabs()
             return
         except (ValueError, RuntimeError, MemoryError, OSError) as exc:
             LOGGER.exception("Pipeline failed")
             st.error(f"Pipeline could not complete: {exc}")
+            render_forecast_tabs()
             return
     if state_key not in st.session_state or st.session_state[state_key][0] != state_hash:
         st.info("Choose your settings and select **Run analysis**. The offline demo runs without network access or credentials.")
         st.warning(DISCLAIMER)
+        render_forecast_tabs()
         return
     _, bundle, probability_path, metrics, importance, screening = st.session_state[state_key]
     output_directory = probability_path.parent
@@ -598,6 +604,7 @@ def main() -> None:
         stored_features = list(getattr(persisted_model, "feature_names_in_", []))
         if (stored_features and stored_features != expected_features) or int(getattr(persisted_model, "n_features_in_", -1)) != len(expected_features):
             st.error("Saved model feature schema does not match this run's metrics. Clear the cache and run again.")
+            render_forecast_tabs()
             return
         st.session_state["loaded_rf_model"] = persisted_model
         st.session_state["loaded_rf_model_path"] = str(model_path)
@@ -626,6 +633,7 @@ def main() -> None:
         high_zones = _load_high_zone_artifact(output_directory / "high_susceptibility_zones.geojson")
     except (ValueError, OSError) as exc:
         st.error(f"High-zone classification could not be refreshed: {exc}")
+        render_forecast_tabs()
         return
     loss_ha = float(screening.vegetation_loss["area_ha"].sum()) if not screening.vegetation_loss.empty else 0.0
     built_ha = float(screening.new_built_up["area_ha"].sum()) if not screening.new_built_up.empty else 0.0
@@ -636,7 +644,7 @@ def main() -> None:
         LOGGER.warning("Could not calculate imagery coverage: %s", exc)
         coverage = None
     high_count = len(high_zones)
-    tabs = st.tabs(["Overview", "Change screening", "Risk insights", "Field action"])
+    tabs = st.tabs(["Overview", "Change screening", "Risk insights", "Field action", *FORECAST_TABS])
     with tabs[0]:
         if actual_synthetic:
             st.warning(SYNTHETIC_BANNER)
@@ -1084,6 +1092,7 @@ def main() -> None:
             downloads[2].download_button("Download GPX patrol points", zones_to_gpx(high_zones), "high_susceptibility_patrol_points.gpx", "application/gpx+xml")
             st.download_button("Download one-page field brief (PDF)", patrol_brief_pdf(high_zones), "bannerghatta_field_brief.pdf", "application/pdf")
         st.caption("Road distances use the current OSM snapshot; boundary distances use the 5 km analysis-buffer edge. Neither is an official access or legal-boundary determination.")
+    render_forecast_tabs(tabs[4:])
     with st.expander("Rainfall context and interpretation"):
         try:
             rainfall = json.loads(bundle.rainfall_path.read_text(encoding="utf-8"))

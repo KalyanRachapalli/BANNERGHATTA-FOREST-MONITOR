@@ -1,0 +1,195 @@
+"""Anchor-dated raster predictors and spatially thinned training cohorts."""
+from __future__ import annotations
+
+import json
+from datetime import date
+from pathlib import Path
+
+import geopandas as gpd
+import numpy as np
+import rasterio
+from rasterio.features import rasterize
+from scipy.ndimage import distance_transform_edt
+
+from feature_policy import assert_features_precede_t0
+from forecast_data import BUILT, NODATA, TREE, annual_path
+
+TRAIN = tuple((year, year + horizon) for year in range(2016, 2021)
+              for horizon in (1, 2, 3) if year + horizon <= 2021)
+TEST = ((2021, 2024), (2022, 2025), (2023, 2026))
+DISTANCE_LIMIT = 20_000
+FEATURES = ("d_edge", "d_built", "d_boundary", "slope", "elevation", "aspect_sin", "aspect_cos",
+            "hist_loss_rate", "ndvi", "nbr", "bsi", "ndvi_trend", "ndvi_std", "nbr_trend",
+            "nbr_std", "bsi_trend", "bsi_std", "history_years", "rain_anomaly", "horizon_years")
+
+
+def read_roads(path: Path | None):
+    if path is None:
+        return {}
+    data = json.loads(path.read_text(encoding="utf-8"))
+    roads = {}
+    for year in (2016, 2017, 2018, 2019, 2020, 2021, 2022, 2023, 2026):
+        if str(year) not in data:
+            raise ValueError(f"Dated OSM snapshots need a verified file for anchor year {year}.")
+        entry = data[str(year)]
+        day = date.fromisoformat(entry["as_of"])
+        if not date(year, 1, 1) <= day <= date(year, 4, 30):
+            raise ValueError(f"Road snapshot for {year} must be dated January–April of that anchor.")
+        road_file = (path.parent / entry["path"]).resolve(strict=True)
+        roads[year] = (day.isoformat(), road_file)
+    return roads
+
+
+def feature_dates(anchor: int, road_day: str | None = None):
+    """Use an exclusive May 1 cutoff after the anchor's dry season."""
+    cutoff = f"{anchor}-05-01"
+    earlier = max(2016, anchor - 5)
+    periods = {
+        feature: {"name": feature, "start": f"{anchor}-01-01", "end": f"{anchor}-04-30"}
+        for feature in ("d_edge", "d_built", "ndvi", "nbr", "bsi")
+    }
+    for key in ("hist_loss_rate", "ndvi_trend", "ndvi_std", "nbr_trend", "nbr_std", "bsi_trend",
+                "bsi_std", "history_years"):
+        periods[key] = ({"name": key, "start": f"{earlier}-01-01", "end": f"{anchor - 1}-04-30"}
+                        if anchor > earlier else {"name": key, "temporal_scope": "static"})
+    periods["rain_anomaly"] = {"name": "rain_anomaly", "start": f"{anchor - 1}-01-01", "end": f"{anchor - 1}-12-31"}
+    for key in ("d_boundary", "slope", "elevation", "aspect_sin", "aspect_cos", "horizon_years"):
+        periods[key] = {"name": key, "temporal_scope": "static"}
+    if road_day:
+        periods["d_road"] = {"name": "d_road", "start": road_day, "end": road_day}
+    assert_features_precede_t0(periods.values(), cutoff)
+    return periods
+
+
+def _distance(mask, pixels):
+    if not mask.any():
+        return np.full(len(pixels[0]), DISTANCE_LIMIT, dtype="float32")
+    result = distance_transform_edt(~mask)[pixels] * 10.0
+    return np.minimum(result, DISTANCE_LIMIT).astype("float32")
+
+
+def _ratio(a, b):
+    return np.divide(a - b, a + b, out=np.zeros_like(a), where=(a + b) > 1e-7)
+
+
+def _indices(image):
+    red, nir, swir1, swir2, blue = image[:5]
+    return np.stack((_ratio(nir, red), _ratio(nir, swir2), _ratio(swir1 + red, nir + blue)))
+
+
+def _valid_spectrum(image):
+    return (np.isfinite(image[:5]) & (image[:5] != NODATA)).all(axis=0)
+
+
+def _prior_features(root, anchor, pixels):
+    """Fit pixel-wise moments on up to five strictly earlier dry seasons."""
+    size = len(pixels[0])
+    count = np.zeros(size, dtype="int16")
+    sums = np.zeros((3, size), dtype="float32")
+    squares = np.zeros_like(sums)
+    sum_time_value = np.zeros_like(sums)
+    sum_time = np.zeros(size, dtype="float32")
+    sum_time2 = np.zeros_like(sum_time)
+    early_toa = np.zeros(size, dtype=bool)
+    opportunities = np.zeros(size, dtype="int16")
+    losses = np.zeros(size, dtype="int16")
+    previous = None
+    for year in range(max(2016, anchor - 5), anchor):
+        with rasterio.open(annual_path(root, year)) as source:
+            data = source.read((1, 2, 3, 4, 5, 9, 10))[:, pixels[0], pixels[1]]
+        valid = _valid_spectrum(data)
+        values = _indices(data)
+        values[:, ~valid] = 0
+        elapsed = year - anchor
+        count += valid
+        sums += values
+        squares += values ** 2
+        sum_time += elapsed * valid
+        sum_time2 += elapsed ** 2 * valid
+        sum_time_value += elapsed * values
+        early_toa |= valid & (data[5] == 1)
+        cover = data[6]
+        if previous is not None:
+            eligible = (previous == TREE) & np.isin(cover, np.arange(9))
+            opportunities += eligible
+            losses += eligible & (cover != TREE)
+        previous = cover
+    denominator = np.maximum(count, 1)
+    std = np.sqrt(np.maximum(0, squares / denominator - (sums / denominator) ** 2))
+    time_variance = sum_time2 - sum_time ** 2 / denominator
+    trends = np.divide(sum_time_value - sums * sum_time / denominator, time_variance,
+                       out=np.zeros_like(sums), where=time_variance > 0)
+    missing = np.full(size, -1, dtype="float32")
+    rate = np.divide(losses, opportunities, out=missing, where=opportunities > 0)
+    return rate, trends, std, count, early_toa
+
+
+def anchor_predictors(root, year, profile, mask, boundary, road=None):
+    road_day, road_path = road or (None, None)
+    dates = feature_dates(year, road_day)
+    with rasterio.open(annual_path(root, year)) as source:
+        image = source.read()
+    available = mask & _valid_spectrum(image) & np.isfinite(image[5:9]).all(axis=0)
+    available &= (image[5:8] != NODATA).all(axis=0) & np.isin(image[8], [0, 1])
+    forest = available & (image[9] == TREE)
+    pixels = np.where(forest)
+    known_cover = mask & np.isin(image[9], np.arange(9))
+    edges = known_cover & (image[9] != TREE)
+    boundary_cells = rasterize([boundary.boundary], out_shape=mask.shape, transform=profile["transform"],
+                               all_touched=True).astype(bool)
+    distances = [_distance(cells, pixels) for cells in (edges, known_cover & (image[9] == BUILT), boundary_cells)]
+    anchor = image[:, pixels[0], pixels[1]]
+    del image
+    rate, trends, std, history_count, early_toa = _prior_features(root, year, pixels)
+    ndvi, nbr, bsi = _indices(anchor)
+    aspect = np.deg2rad(anchor[7])
+    rain = anchor[10]
+    if not (np.isfinite(rain) & (rain != NODATA)).all():
+        raise ValueError(f"{year}: CHIRPS is missing at one or more eligible forest pixels.")
+    columns = [*distances, anchor[6], anchor[5], np.sin(aspect), np.cos(aspect), rate, ndvi, nbr, bsi,
+               trends[0], std[0], trends[1], std[1], trends[2], std[2], history_count, rain, np.zeros_like(rain)]
+    if road_path:
+        frame = gpd.read_file(road_path).to_crs(profile["crs"])
+        road_cells = rasterize(frame.geometry, out_shape=mask.shape, transform=profile["transform"],
+                               all_touched=True).astype(bool)
+        columns.append(_distance(road_cells, pixels))
+    transform = profile["transform"]
+    xy = np.column_stack((transform.c + (pixels[1] + .5) * 10, transform.f - (pixels[0] + .5) * 10))
+    return np.column_stack(columns).astype("float32"), xy, pixels, (anchor[8] == 1) | early_toa, dates
+
+
+def labeled_outcomes(root, end, pixels):
+    """Only observed, confidently classified endpoints can be scored."""
+    with rasterio.open(annual_path(root, end)) as source:
+        land, toa = source.read((10, 9))[:, pixels[0], pixels[1]]
+    eligible = np.isin(land, np.arange(9)) & np.isin(toa, [0, 1])
+    return eligible, (land == BUILT).astype("uint8"), toa == 1
+
+
+def thin_sample(y, xy, max_samples, min_distance, seed):
+    """Select both classes with a shared minimum Euclidean distance."""
+    rng = np.random.default_rng(seed)
+    candidates = [rng.permutation(np.flatnonzero(y == label)) for label in (0, 1)]
+    count = min(max_samples // 2, *(len(c) for c in candidates))
+    if count == 0:
+        return np.empty(0, dtype=int)
+    chosen = [[], []]
+    occupied = {}
+    cells = np.floor(xy / min_distance).astype("int64")
+    for i in range(max(map(len, candidates))):
+        if not any(i < len(group) and len(chosen[label]) < count for label, group in enumerate(candidates)):
+            break
+        for label, group in enumerate(candidates):
+            if len(chosen[label]) >= count or i >= len(group):
+                continue
+            index = group[i]
+            a, b = cells[index]
+            neighbors = (j for u in range(a - 1, a + 2) for v in range(b - 1, b + 2)
+                         for j in occupied.get((u, v), ()))
+            if any(np.sum((xy[index] - xy[j]) ** 2) < min_distance ** 2 for j in neighbors):
+                continue
+            chosen[label].append(index)
+            occupied.setdefault((a, b), []).append(index)
+    balanced = min(map(len, chosen))
+    return np.asarray(chosen[0][:balanced] + chosen[1][:balanced], dtype=int)
+

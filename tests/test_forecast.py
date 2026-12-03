@@ -1,0 +1,106 @@
+"""Part 2 regression coverage for temporal isolation, raster masks, and UI artifacts."""
+from pathlib import Path
+
+import numpy as np
+import pytest
+import rasterio
+from scipy.spatial.distance import pdist
+from streamlit.testing.v1 import AppTest
+
+import forecast_features
+from feature_policy import assert_forecast_cohorts
+from forecast_data import NODATA, TREE, annual_path, generate_demo, validate_inputs
+from forecast_features import TEST, TRAIN, anchor_predictors, feature_dates, thin_sample
+from forecast_model import model_metrics
+from forecast_pipeline import MAIN, THREE, run_forecast
+from forecast_ui import TAB_NAMES
+
+
+def test_forecast_cohorts_and_observation_cutoffs():
+    assert len(TRAIN) == 12
+    assert {end - start for start, end in TRAIN} == {1, 2, 3}
+    assert TEST == ((2021, 2024), (2022, 2025), (2023, 2026))
+    assert_forecast_cohorts(TRAIN, TEST, 2021)
+    with pytest.raises(ValueError, match="Training outcomes"):
+        assert_forecast_cohorts((*TRAIN, TEST[0]), TEST, 2021)
+    with pytest.raises(ValueError, match="strictly before"):
+        feature_dates(2021, "2021-05-01")
+    observed = feature_dates(2021, "2021-04-30")
+    assert observed["ndvi"]["end"] == "2021-04-30"
+    assert observed["ndvi_trend"]["end"] == "2020-04-30"
+    assert observed["rain_anomaly"]["end"] == "2020-12-31"
+
+
+def test_spaced_samples_balance_and_area_capture():
+    xy = np.column_stack((np.arange(24) * 10., np.zeros(24)))
+    y = np.arange(24) % 2
+    indices = thin_sample(y, xy, max_samples=24, min_distance=30, seed=42)
+    assert len(indices) > 0
+    assert (pdist(xy[indices]) >= 30).all()
+    assert y[indices].mean() == .5
+    metrics = model_metrics([1, 0, 1, 0, 0, 0, 0, 0, 0, 0], np.linspace(.9, 0, 10), curves=True)
+    assert metrics["top_area"]["10"]["precision"] == 1
+    assert metrics["top_area"]["10"]["capture"] == .5
+    assert metrics["top_area"]["20"]["precision"] == .5
+    assert sum(row["pixels"] for row in metrics["reliability"]) == 10
+
+
+@pytest.fixture(scope="module")
+def completed_demo(tmp_path_factory):
+    root = tmp_path_factory.mktemp("forest_forecast")
+    inputs = root / "inputs"
+    generate_demo(inputs)
+    report, manifest = run_forecast(inputs, root / "results", sample_target=100,
+                                    road_history=inputs / "demo_road_history.json")
+    return inputs, root / "results", report, manifest
+
+
+def test_anchor_file_reads_exclude_future(completed_demo, monkeypatch):
+    inputs, _, _, _ = completed_demo
+    _, profile, inside, geometry, _, _ = validate_inputs(inputs)
+    years_read = []
+
+    def observe(root, year):
+        years_read.append(year)
+        return annual_path(root, year)
+
+    monkeypatch.setattr(forecast_features, "annual_path", observe)
+    x, xy, pixels, _, _ = anchor_predictors(inputs, 2021, profile, inside, geometry)
+    assert len(x) == len(xy) == len(pixels[0])
+    assert sorted(years_read) == list(range(2016, 2022))
+
+
+def test_forecast_raster_standing_forest_and_provenance(completed_demo):
+    inputs, output, report, manifest = completed_demo
+    assert manifest["provenance"] == "SYNTHETIC"
+    assert len(report["training_cohorts"]) == 12
+    assert set(report["spatial_cv"]) == {MAIN, THREE}
+    assert [row["cohort"] for row in report["cohorts"]] == ["2021->2024", "2022->2025", "2023->2026"]
+    assert all(row["models"][MAIN]["status"] == "ok" for row in report["cohorts"])
+    with rasterio.open(annual_path(inputs, 2026)) as source:
+        expected = source.read(10) == TREE
+    with rasterio.open(output / "forecast_3yr_2026_2029.tif") as source:
+        assert source.nodata == NODATA and source.count == 2
+        assert source.tags()["DATA_PROVENANCE"] == "SYNTHETIC"
+        probability, rank = source.read()
+        assert np.array_equal(probability != NODATA, expected)
+        assert np.array_equal(rank != NODATA, expected)
+        assert ((0 <= probability[expected]) & (probability[expected] <= 1)).all()
+        assert ((0 <= rank[expected]) & (rank[expected] <= 100)).all()
+    with rasterio.open(output / "forecast_3yr_uncertainty.tif") as source:
+        variance = source.read(1)
+        assert np.array_equal(variance != NODATA, expected)
+        assert ((0 <= variance[expected]) & (variance[expected] <= .25 + 1e-7)).all()
+
+
+def test_forecast_tabs_open_without_running_historical_pipeline(completed_demo, monkeypatch):
+    _, output, _, _ = completed_demo
+    monkeypatch.setenv("BANNERGHATTA_FORECAST_DIR", str(output))
+    app = AppTest.from_file(str(Path(__file__).resolve().parents[1] / "app.py")).run(timeout=60)
+    assert not app.exception, [error.message for error in app.exception]
+    assert not app.error, [error.value for error in app.error]
+    assert tuple(tab.label for tab in app.tabs) == TAB_NAMES
+    assert all(any("SYNTHETIC DATA" in warning.value for warning in tab.warning) for tab in app.tabs)
+    assert {widget.label for widget in app.download_button} >= {"GeoJSON", "KML", "GPX", "1-Page PDF Patrol Brief"}
+    next(widget for widget in app.radio if widget.label == "Map layer").set_value("Risk × uncertainty").run(timeout=30)
+    assert not app.exception and not app.error

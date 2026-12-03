@@ -93,10 +93,12 @@ def test_streamlit_synthetic_tabs_render_without_exceptions(tmp_path, monkeypatc
     assert not app.exception, [item.message for item in app.exception]
     assert [tab.label for tab in app.tabs] == [
         "Overview", "Change screening", "Risk insights", "Field action",
+        "3-Year Future Forecast (2026–2029)", "Model Accuracy & 2021–2026 Proof",
+        "Field Patrol Priorities & Exports",
     ]
     assert all(tab.children for tab in app.tabs)
     missing_banners = [
-        tab.label for tab in app.tabs
+        tab.label for tab in app.tabs[:4]
         if not any("SYNTHETIC DATA" in warning.value for warning in tab.warning)
     ]
     assert not missing_banners, {tab.label: [item.value for item in tab.warning] for tab in app.tabs}

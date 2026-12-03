@@ -38,7 +38,11 @@ def main() -> int:
     parser.add_argument("--current-date", default=PRESENT_START, help="Second comparison date (default: configured comparison date).")
     parser.add_argument("--same-season", action="store_true", help="Align the second composite to the first date's month and day.")
     parser.add_argument("--robust-mad", action="store_true", help="Use exploratory per-run median/MAD thresholds instead of fixed thresholds.")
+    parser.add_argument("--forecast", action="store_true",
+                        help="Also verify Part 2 in an isolated subfolder (synthetic mode only).")
     args = parser.parse_args()
+    if args.forecast and args.mode != "synthetic":
+        parser.error("Use forecast_pipeline.py for live or precomputed Part 2 execution.")
     faulthandler.dump_traceback_later(120, repeat=True)
     def stop_overrun():
         faulthandler.dump_traceback(all_threads=True)
@@ -52,6 +56,8 @@ def main() -> int:
     else:
         output = args.output.expanduser().resolve()
         output.mkdir(parents=True, exist_ok=True)
+    if args.forecast and (output / "forecast_3yr").exists():
+        parser.error("Forecast outputs already exist under this directory. Choose a new --output folder.")
     settings = PipelineSettings(gee_project_id=os.environ.get("GEE_PROJECT_ID", ""), scale_meters=args.scale)
     try:
         past_date, selected_current_date = date.fromisoformat(args.past_date), date.fromisoformat(args.current_date)
@@ -110,6 +116,20 @@ def main() -> int:
     print("Outputs:")
     for path in (bundle.stack_path, bundle.boundaries_path, bundle.roads_path, bundle.rainfall_path, bundle.quality_path, bundle.annual_coverage_path, *screen_vectors, model.probability_path, model.high_zones_path, output / "model" / "model_metrics.json", output / "model" / "feature_importance.json", output / "model" / "feature_importance.csv", output / "model" / "random_forest.joblib", output / "model" / "model_artifact_metadata.json", output / "model" / "temporal_evaluation.json", output / "model" / "temporal_feature_importance.json", output / "model" / "temporal_feature_importance.csv", output / "run_config.json", output / "run_manifest.json"):
         print(f"  {path.resolve()}")
+    if args.forecast:
+        from forecast_data import generate_demo
+        from forecast_pipeline import MAIN, run_forecast
+
+        forecast = output / "forecast_3yr"
+        inputs = forecast / "inputs"
+        generate_demo(inputs)
+        evaluation, _ = run_forecast(inputs, forecast, sample_target=600,
+                                     road_history=inputs / "demo_road_history.json")
+        for cohort in evaluation["cohorts"]:
+            metrics = cohort["models"][MAIN]
+            print(f"[SYNTHETIC] Forecast {cohort['cohort']}: PR-AUC={metrics['pr_auc']:.4f}; "
+                  f"ROC-AUC={metrics['roc_auc']:.4f}; top-10% capture={metrics['top_area']['10']['capture']:.1%}")
+        print(f"[SYNTHETIC] Forecast artifacts: {forecast.resolve()}")
     return 0
 
 

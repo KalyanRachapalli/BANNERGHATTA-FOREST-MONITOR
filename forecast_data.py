@@ -1,0 +1,201 @@
+"""Read and export the separate 2016–2026 forecast inputs."""
+from __future__ import annotations
+
+import json
+import logging
+from dataclasses import replace
+from pathlib import Path
+
+import geopandas as gpd
+import numpy as np
+import rasterio
+from rasterio.features import geometry_mask
+from rasterio.transform import from_origin
+from shapely.geometry import LineString, box
+
+from atomic_io import atomic_path
+from config import PipelineSettings
+from gee_pipeline import (
+    _export_tiled_stack,
+    _fetch_roads,
+    _load_boundaries,
+    initialise_earth_engine,
+)
+from synthetic_data import artifact_bundle
+
+SCHEMA = "bannerghatta-forecast-1"
+YEARS = range(2016, 2027)
+BANDS = ("red", "nir", "swir1", "swir2", "blue", "elevation_m", "slope_deg", "aspect_deg",
+         "toa_fallback", "land_cover", "prior_year_rain_anomaly")
+TREE, BUILT = 1, 6
+NODATA = -9999.0
+REFLECTANCE = ["B4", "B8", "B11", "B12", "B2"]
+COVER = ["water", "trees", "grass", "flooded_vegetation", "crops", "shrub_and_scrub", "built", "bare", "snow_and_ice"]
+LOGGER = logging.getLogger(__name__)
+
+
+def write_json(path: Path, payload) -> None:
+    with atomic_path(path) as temporary:
+        temporary.write_text(json.dumps(payload, indent=2, allow_nan=False), encoding="utf-8")
+
+
+def _export_year(ee, region, year, climatology):
+    start, end = f"{year}-01-01", f"{year}-05-01"
+    dw = ee.ImageCollection("GOOGLE/DYNAMICWORLD/V1").filterBounds(region).filterDate(start, end)
+    cover = dw.select(COVER).mean()
+    land = cover.toArray().arrayArgmax().arrayGet(ee.Image.constant([0])).rename("land_cover")
+    land = land.updateMask(cover.reduce(ee.Reducer.max()).gte(0.5)).updateMask(dw.select("label").count().gte(3))
+
+    def clear_sr(image):
+        scl = image.select("SCL")
+        clear = scl.remap([2, 4, 5, 6], [1, 1, 1, 1], 0)
+        return image.updateMask(clear).select(REFLECTANCE).multiply(0.0001)
+
+    sr = ee.ImageCollection("COPERNICUS/S2_SR_HARMONIZED").filterBounds(region).filterDate(start, end)
+    sr_count = sr.size().getInfo()
+    empty = ee.Image.constant([0] * len(REFLECTANCE)).rename(REFLECTANCE).toFloat().selfMask()
+    composite = sr.map(clear_sr).median() if sr_count else empty
+    sr_valid = composite.select("B8").mask().unmask(0, False)
+    fallback = sr_valid.multiply(0)
+    toa_count = 0
+    if year <= 2018:
+        toa = ee.ImageCollection("COPERNICUS/S2_HARMONIZED").filterBounds(region).filterDate(start, end)
+        toa = toa.filter(ee.Filter.inList("system:index", dw.aggregate_array("system:index"))).linkCollection(dw, ["label"])
+        toa_count = toa.size().getInfo()
+        if toa_count:
+            toa_image = toa.map(lambda im: im.updateMask(im.select("label").mask()).select(REFLECTANCE).multiply(0.0001)).median()
+            fallback = sr_valid.Not().And(toa_image.select("B8").mask().unmask(0, False))
+            composite = composite.unmask(toa_image, False)
+    fallback = fallback.updateMask(composite.select("B8").mask()).rename("toa_fallback")
+    terrain = ee.Terrain.products(ee.Image("NASA/NASADEM_HGT/001").select("elevation"))
+    rain = ee.ImageCollection("UCSB-CHG/CHIRPS/DAILY").filterDate(f"{year - 1}-01-01", f"{year}-01-01").sum()
+    anomaly = rain.subtract(climatology).divide(climatology).rename("prior_year_rain_anomaly")
+    result = (composite.rename(list(BANDS[:5]))
+              .addBands(terrain.select(["elevation", "slope", "aspect"], list(BANDS[5:8])))
+              .addBands(fallback).addBands(land).addBands(anomaly))
+    return result.clip(region).toFloat(), {"sr_scenes": sr_count, "matched_toa_scenes": toa_count}
+
+
+def acquire_live_inputs(root: Path, settings: PipelineSettings) -> None:
+    """Download native 10 m forecast sidecars without rebuilding Part 1."""
+    settings = replace(settings, scale_meters=10, nodata=NODATA)
+    root.mkdir(parents=True, exist_ok=True)
+    ee = initialise_earth_engine(settings.gee_project_id)
+    bundle = artifact_bundle(root)
+    _, region, bounds = _load_boundaries(ee, settings, bundle)
+    if settings.official_esz_path and "official_esz_boundary" not in set(gpd.read_file(bundle.boundaries_path)["name"]):
+        raise ValueError("The supplied official ESZ did not pass validation.")
+    climatology = (ee.ImageCollection("UCSB-CHG/CHIRPS/DAILY")
+                   .filterDate("1981-01-01", "2011-01-01").mean().multiply(365.2425))
+    series = root / "forecast_annual"
+    series.mkdir(exist_ok=True)
+    counts = {}
+    for year in YEARS:
+        image, counts[str(year)] = _export_year(ee, region, year, climatology)
+        year_bundle = replace(bundle, directory=series / str(year), stack_path=series / f"annual_{year}.tif")
+        _export_tiled_stack(ee, image, bounds, region, year_bundle, settings,
+                            band_descriptions=BANDS, reflectance_band_count=5)
+        LOGGER.info("Forecast input year %s exported", year)
+    _fetch_roads(bundle, bounds)  # Current roads are used only for patrol distances.
+    write_json(root / "forecast_inputs.json", {"schema": SCHEMA, "provenance": "REAL",
+               "sources": ["COPERNICUS/S2_SR_HARMONIZED", "COPERNICUS/S2_HARMONIZED",
+                           "GOOGLE/DYNAMICWORLD/V1", "NASA/NASADEM_HGT/001", "UCSB-CHG/CHIRPS/DAILY"],
+               "dry_season": "January–April", "scene_counts": counts})
+
+
+def annual_path(root: Path, year: int) -> Path:
+    return root / "forecast_annual" / f"annual_{year}.tif"
+
+
+def validate_inputs(root: Path):
+    """Check alignment, provenance and reflectance health on the analysis mask."""
+    manifest = json.loads((root / "forecast_inputs.json").read_text(encoding="utf-8"))
+    if manifest.get("schema") != SCHEMA or manifest.get("provenance") not in {"REAL", "SYNTHETIC"}:
+        raise ValueError("Forecast inputs need a recognized schema and provenance.")
+    boundaries = gpd.read_file(root / "aoi_boundaries.geojson")
+    selected = boundaries.loc[boundaries["name"] == "official_esz_boundary"]
+    official = not selected.empty
+    if not official:
+        selected = boundaries.loc[boundaries["name"] == "analytical_buffer_5km"]
+    if selected.empty or selected.crs is None:
+        raise ValueError("Forecast inputs need an official ESZ or 5 km proxy geometry with a CRS.")
+    health = {}
+    for year in YEARS:
+        with rasterio.open(annual_path(root, year)) as source:
+            if source.descriptions != BANDS or source.nodata != NODATA:
+                raise ValueError(f"{year}: forecast bands or nodata differ from the {SCHEMA} contract.")
+            if year == YEARS.start:
+                profile = source.profile
+                transform = source.transform
+                if (not source.crs or not source.crs.is_projected or source.crs.linear_units_factor[1] != 1
+                        or transform.a != 10 or transform.e != -10 or transform.b != 0 or transform.d != 0):
+                    raise ValueError("Forecast inputs need an aligned, north-up projected 10 m grid in metres.")
+                geom = selected.to_crs(source.crs).geometry.union_all()
+                if not geom.is_valid or geom.is_empty:
+                    raise ValueError("Invalid analysis boundary geometry.")
+                inside = geometry_mask([geom], out_shape=source.shape, transform=transform, invert=True)
+                if not inside.any():
+                    raise ValueError("Analysis geometry does not overlap the forecast grid.")
+            if (source.crs, source.transform, source.shape) != (profile["crs"], profile["transform"],
+                                                               (profile["height"], profile["width"])):
+                raise ValueError(f"{year}: forecast grid is not aligned.")
+            bands = {}
+            for index, name in enumerate(BANDS[:5], 1):
+                data = source.read(index)[inside]
+                valid = data[np.isfinite(data) & (data != NODATA)]
+                coverage = valid.size / data.size
+                if coverage < 0.5 or valid.max() <= 0 or valid.max() <= valid.min():
+                    raise ValueError(f"{year} {name}: unhealthy reflectance ({coverage:.1%} valid).")
+                bands[name] = {"valid_fraction": coverage, "min": float(valid.min()), "max": float(valid.max())}
+            provenance = source.read(9)[inside]
+            observed = provenance != NODATA
+            if (not np.isin(provenance[observed], [0, 1]).all()
+                    or (year > 2018 and (provenance == 1).any())):
+                raise ValueError(f"{year}: invalid early-season TOA provenance.")
+            health[str(year)] = {"reflectance": bands, "toa_pixels": int((provenance == 1).sum()),
+                                 "sr_pixels": int((provenance == 0).sum())}
+    return manifest, profile, inside, geom, official, health
+
+
+def generate_demo(root: Path, seed: int = 42) -> None:
+    """Generate repeatable, clearly synthetic annual conversions for offline checks."""
+    rng = np.random.default_rng(seed)
+    size = 144
+    transform = from_origin(775000, 1410000, 10, 10)
+    extent = box(775000, 1410000 - size * 10, 775000 + size * 10, 1410000)
+    annual_path(root, 2016).parent.mkdir(parents=True, exist_ok=True)
+    gpd.GeoDataFrame({"name": ["park_boundary", "analytical_buffer_5km"]},
+                     geometry=[extent.buffer(-200), extent], crs="EPSG:32643").to_crs(4326).to_file(
+                         root / "aoi_boundaries.geojson", driver="GeoJSON")
+    rows, cols = np.indices((size, size))
+    land = np.ones((size, size), dtype="float32")
+    land[cols < 5] = 0
+    land[(rows % 38 < 4) & (cols > 80)] = 4
+    land[(cols % 39 < 3) & (rows % 21 < 6)] = BUILT
+    elevation = 840 + rows + 12 * np.sin(cols / 9)
+    slope = 3 + 12 * (np.sin(rows / 19) ** 2)
+    noise = rng.normal(0, 0.012, land.shape)
+    hazard = (0.004 + 0.024 * (cols % 39 < 12)) * (0.55 + (slope < 9))
+    profile = {"driver": "GTiff", "dtype": "float32", "count": len(BANDS), "nodata": NODATA, "crs": "EPSG:32643",
+                   "width": size, "height": size, "transform": transform, "compress": "deflate"}
+    roads = {}
+    for year in YEARS:
+        if year > 2016:
+            land[(land == TREE) & (rng.random(land.shape) < hazard)] = BUILT
+        forest = land == TREE
+        sample = np.stack([
+            np.where(forest, .13, .25) + noise, np.where(forest, .57, .29) + noise,
+            np.where(forest, .22, .39) + noise, np.where(forest, .19, .35) + noise,
+            np.where(forest, .06, .14) + noise, elevation, slope, (cols * 6) % 360,
+            (cols > 130) & (year <= 2018), land, 0.13 * np.sin(year + rows / 160),
+        ]).astype("float32")
+        with rasterio.open(annual_path(root, year), "w", **profile) as target:
+            target.write(sample)
+            target.descriptions = BANDS
+        roads[str(year)] = {"as_of": f"{year}-04-30", "path": "demo_roads.geojson"}
+    gpd.GeoDataFrame(geometry=[LineString([(775000 + col * 10, 1408560), (775000 + col * 10, 1410000)])
+                               for col in (6, 45, 84, 123)], crs=profile["crs"]).to_file(
+                                   root / "demo_roads.geojson", driver="GeoJSON")
+    write_json(root / "demo_road_history.json", roads)
+    write_json(root / "forecast_inputs.json", {"schema": SCHEMA, "provenance": "SYNTHETIC",
+               "sources": ["generated demo arrays"], "dry_season": "simulated January–April"})

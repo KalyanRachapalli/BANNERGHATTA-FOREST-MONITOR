@@ -1,0 +1,263 @@
+"""Buffered spatial model selection, calibration and metrics for Part 2."""
+from __future__ import annotations
+
+from dataclasses import dataclass
+
+import numpy as np
+from scipy.spatial import cKDTree
+from scipy.special import expit, logit
+from sklearn.ensemble import HistGradientBoostingClassifier, RandomForestClassifier
+from sklearn.linear_model import LogisticRegression
+from sklearn.metrics import average_precision_score, brier_score_loss, roc_auc_score
+from sklearn.model_selection import GroupKFold
+from sklearn.pipeline import make_pipeline
+from sklearn.preprocessing import StandardScaler
+
+SEED = 42
+CANDIDATES = (
+    {"n_estimators": 200, "max_depth": 12, "min_samples_leaf": 4, "max_features": "sqrt", "class_weight": None},
+    {"n_estimators": 300, "max_depth": 18, "min_samples_leaf": 8, "max_features": 0.7, "class_weight": "balanced_subsample"},
+    {"n_estimators": 400, "max_depth": None, "min_samples_leaf": 12, "max_features": "sqrt", "class_weight": "balanced"},
+    {"n_estimators": 500, "max_depth": 10, "min_samples_leaf": 16, "max_features": 0.8, "class_weight": None},
+)
+TOP_FRACTIONS = (.05, .10, .20)
+
+
+@dataclass
+class Samples:
+    x: np.ndarray
+    y: np.ndarray
+    xy: np.ndarray
+    horizon: np.ndarray
+
+    def subset(self, mask):
+        return Samples(self.x[mask], self.y[mask], self.xy[mask], self.horizon[mask])
+
+
+def model_metrics(y, p, *, curves=False):
+    """Use observed standing-forest pixels, each representing one equal area."""
+    y, p = np.asarray(y), np.asarray(p)
+    n = len(y)
+    if n == 0:
+        return {"status": "no_observed_pixels", "pixels": 0, "positives": 0}
+    positives = int(y.sum())
+    order = np.argsort(-p, kind="stable")
+    counts = np.cumsum(y[order], dtype="int64")
+    base = positives / n
+    result = {"status": "ok" if 0 < positives < n else "one_class", "pixels": n, "positives": positives,
+              "area_ha": n * .01, "event_rate": base, "pr_auc": float(average_precision_score(y, p)) if positives else None,
+              "roc_auc": float(roc_auc_score(y, p)) if 0 < positives < n else None,
+              "brier_score": float(brier_score_loss(y, p)),
+              "top_area": {}}
+
+    def at_fraction(fraction):
+        k = min(n, max(1, int(np.ceil(fraction * n))))
+        precision = float(counts[k - 1] / k)
+        return {"fraction": fraction, "selected_pixels": k, "precision": precision,
+                "capture": float(counts[k - 1] / positives) if positives else None,
+                "lift": precision / base if base else None}
+
+    for fraction in TOP_FRACTIONS:
+        result["top_area"][str(int(fraction * 100))] = at_fraction(fraction)
+    if curves:
+        result["gain_lift"] = [at_fraction(float(f)) for f in np.arange(1, 21) / 20]
+        bins = np.minimum((p * 10).astype(int), 9)
+        result["reliability"] = [
+            {"bin": index, "pixels": int((bins == index).sum()), "mean_probability": float(p[bins == index].mean()),
+             "observed_fraction": float(y[bins == index].mean())}
+            for index in range(10) if (bins == index).any()
+        ]
+    return result
+
+
+def block_ids(xy, size):
+    coords = np.floor(xy / size).astype("int64")
+    _, groups = np.unique(coords, axis=0, return_inverse=True)
+    return groups
+
+
+def buffered_folds(data, block_size, repeats=2):
+    """Repeated GroupKFold on entire blocks plus a half-block distance purge."""
+    groups = block_ids(data.xy, block_size)
+    unique = np.unique(groups)
+    fold_count = min(3, len(unique))
+    if fold_count < 2:
+        return []
+    folds = []
+    for repeat in range(repeats):
+        order = np.random.default_rng(SEED + repeat).permutation(unique)
+        for _, selected in GroupKFold(n_splits=fold_count).split(order, groups=np.arange(len(order))):
+            valid_mask = np.isin(groups, order[selected])
+            train, valid = np.flatnonzero(~valid_mask), np.flatnonzero(valid_mask)
+            gap = cKDTree(data.xy[valid]).query(data.xy[train], k=1)[0]
+            train = train[gap >= block_size / 2]
+            if np.unique(data.y[train]).size == 2 and np.unique(data.y[valid]).size == 2:
+                folds.append((train, valid))
+    return folds
+
+
+def residual_block_size(data):
+    """Estimate a training-only residual semivariogram from a spatial pilot."""
+    rng = np.random.default_rng(SEED)
+    folds = buffered_folds(data, 500, repeats=1)
+    if not folds:
+        return 500, {"status": "insufficient_pilot_blocks", "lags": []}
+    train, valid = folds[0]
+    pilot = make_pipeline(StandardScaler(), LogisticRegression(max_iter=400)).fit(data.x[train], data.y[train])
+    chosen = rng.choice(valid, min(len(valid), 1600), replace=False)
+    residual = data.y[chosen] - pilot.predict_proba(data.x[chosen])[:, 1]
+    left, right = np.triu_indices(len(chosen), k=1)
+    distance = np.linalg.norm(data.xy[chosen[left]] - data.xy[chosen[right]], axis=1)
+    gamma = (residual[left] - residual[right]) ** 2 / 2
+    sill = float(np.var(residual))
+    bins = []
+    selected = None
+    for lag in (250, 500, 1000, 2000, 3000, 5000):
+        covered = (distance >= lag * .7) & (distance < lag * 1.3)
+        if covered.sum() < 30:
+            continue
+        mean = float(gamma[covered].mean())
+        bins.append({"lag_m": lag, "pairs": int(covered.sum()), "semivariance": mean})
+        if selected is None and sill > 0 and mean >= .95 * sill:
+            selected = max(500, lag)
+    # Report when the spatial extent cannot support the estimated correlation range.
+    estimated = selected
+    selected = next((size for size in (selected or 1000, 1000, 500, 250)
+                     if len(buffered_folds(data, size, repeats=1)) >= 2), 250)
+    return selected, {"status": "estimated" if selected == estimated else "feasible_fallback",
+                      "estimated_range_m": estimated, "sill": sill, "lags": bins}
+
+
+def forest(params):
+    return RandomForestClassifier(**params, random_state=SEED, n_jobs=2)
+
+
+def crossfit(estimator, data, folds, columns=None):
+    """Return each training pixel's mean prediction from its spatial held-out folds."""
+    from sklearn.base import clone
+
+    x = data.x if columns is None else data.x[:, columns]
+    votes, counts = np.zeros(len(x)), np.zeros(len(x), dtype=int)
+    scores = []
+    for train, valid in folds:
+        fitted = clone(estimator).fit(x[train], data.y[train])
+        p = fitted.predict_proba(x[valid])[:, 1]
+        votes[valid] += p
+        counts[valid] += 1
+        metrics = model_metrics(data.y[valid], p)
+        scores.append({"training": len(train), "validation": len(valid),
+                       "pr_auc": metrics["pr_auc"], "top_10_capture": metrics["top_area"]["10"]["capture"]})
+    keep = counts > 0
+    return keep, votes[keep] / counts[keep], scores
+
+
+def select_forest(data, block_size):
+    """Tune on training cohorts only, with equal weight on PR and top-10 capture."""
+    folds = buffered_folds(data, block_size)
+    if len(folds) < 2:
+        raise ValueError("Forecast training needs at least two usable buffered spatial folds.")
+    results = []
+    for params in CANDIDATES:
+        keep, p, scores = crossfit(forest(params), data, folds)
+        metrics = model_metrics(data.y[keep], p)
+        pr = float(np.mean([row["pr_auc"] for row in scores]))
+        capture = float(np.mean([row["top_10_capture"] for row in scores]))
+        results.append({"params": params, "pr_auc": pr, "top_10_capture": capture,
+                        "objective": (pr + capture) / 2, "folds": scores, "pooled_oof": metrics})
+    winner = max(results, key=lambda row: row["objective"])
+    return winner["params"], results
+
+
+@dataclass
+class Calibration:
+    intercept: float
+    coefficient: float
+    offset: float
+    training_area_prevalence: float
+    sampled_prevalence: float
+    oof_pixels: int
+
+    def apply(self, p):
+        return expit(self.intercept + self.coefficient * logit(np.clip(p, 1e-6, 1 - 1e-6)) + self.offset)
+
+
+def calibrate(data, block_size, params, area_prevalence):
+    keep, p, _ = crossfit(forest(params), data, buffered_folds(data, block_size))
+    focus = data.horizon[keep] == 3
+    labels, raw = data.y[keep][focus], p[focus]
+    if np.unique(labels).size != 2 or not 0 < area_prevalence < 1:
+        raise ValueError("Three-year spatial OOF predictions need both classes for calibration.")
+    platt = LogisticRegression().fit(logit(np.clip(raw, 1e-6, 1 - 1e-6))[:, None], labels)
+    sample_rate = float(labels.mean())
+    return Calibration(float(platt.intercept_[0]), float(platt.coef_[0, 0]),
+                       float(logit(area_prevalence) - logit(sample_rate)), area_prevalence,
+                       sample_rate, int(labels.size))
+
+
+def bootstrap_intervals(y, p, groups, iterations=200):
+    rng = np.random.default_rng(SEED)
+    indices = [np.flatnonzero(groups == group) for group in np.unique(groups)]
+    if len(indices) < 2 or np.unique(y).size != 2:
+        return None
+    estimates = []
+    for _ in range(iterations):
+        picks = np.concatenate([indices[i] for i in rng.integers(len(indices), size=len(indices))])
+        if np.unique(y[picks]).size != 2:
+            continue
+        scored = model_metrics(y[picks], p[picks])
+        estimates.append([scored["pr_auc"], scored["roc_auc"], scored["top_area"]["10"]["capture"]])
+    if not estimates:
+        return None
+    intervals = np.percentile(estimates, [2.5, 97.5], axis=0).T
+    return {"replicates": len(estimates), **dict(zip(("pr_auc", "roc_auc", "top_10_capture"), intervals.tolist(), strict=True))}
+
+
+def block_sensitivity(data, params):
+    rows = []
+    for size in (1000, 2000, 5000):
+        folds = buffered_folds(data, size)
+        if not folds:
+            rows.append({"block_m": size, "status": "insufficient_buffered_blocks"})
+            continue
+        keep, p, _ = crossfit(forest(params), data, folds)
+        y = data.y[keep]
+        rows.append({"block_m": size, "status": "ok", "folds": len(folds), "metrics": model_metrics(y, p),
+                     "cluster_bootstrap_ci95": bootstrap_intervals(y, p, block_ids(data.xy[keep], size))})
+    return rows
+
+
+def fit_benchmarks(data, names, params):
+    """Refit all comparisons on precisely the training cohorts used by the RF."""
+    all_columns = list(range(len(names)))
+    definitions = {
+        "hist_gradient_boosting": (HistGradientBoostingClassifier(random_state=SEED, max_iter=100), all_columns),
+        "logistic_regression": (make_pipeline(StandardScaler(), LogisticRegression(max_iter=400)), all_columns),
+    }
+    for feature in ("d_road", "d_edge"):
+        if feature in names:
+            definitions[feature + "_only"] = (make_pipeline(StandardScaler(), LogisticRegression(max_iter=400)), [names.index(feature)])
+    for feature in ("d_road", "d_edge", "d_built", "d_boundary", "slope", "hist_loss_rate"):
+        if feature in names:
+            definitions["without_" + feature] = (forest(params), [i for i, name in enumerate(names) if name != feature])
+    return {name: (model.fit(data.x[:, columns], data.y), columns) for name, (model, columns) in definitions.items()}
+
+
+def predict(model, features, columns=None, *, batch=30_000, variance=False):
+    means = np.empty(len(features), dtype="float64")
+    spreads = np.empty_like(means) if variance else None
+    for start in range(0, len(features), batch):
+        window = slice(start, start + batch)
+        block = features[window] if columns is None else features[window][:, columns]
+        if variance:
+            if spreads is None:
+                raise RuntimeError("Variance output was not initialized.")
+            total, squared = np.zeros(len(block)), np.zeros(len(block))
+            for tree in model.estimators_:
+                votes = tree.predict_proba(block)[:, 1]
+                total += votes
+                squared += votes ** 2
+            means[window] = total / len(model.estimators_)
+            spreads[window] = np.maximum(0, squared / len(model.estimators_) - means[window] ** 2)
+        else:
+            means[window] = model.predict_proba(block)[:, 1]
+    return means, spreads
