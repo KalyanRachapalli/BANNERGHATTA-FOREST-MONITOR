@@ -163,6 +163,8 @@ def _accuracy_tab(report):
         st.write("Gain and lift")
         st.dataframe(pooled.get("gain_lift", []), hide_index=True)
     with st.expander("Feature Ablations & SR/TOA Data Quality"):
+        if execution.get("ablations") == "skipped":
+            st.info("Feature ablations were skipped for this run.")
         st.dataframe([_table_row(name, scores) for name, scores in report["pooled"].items()
                       if name.startswith("without_")], hide_index=True)
         st.dataframe(report["toa_fallback"], hide_index=True)

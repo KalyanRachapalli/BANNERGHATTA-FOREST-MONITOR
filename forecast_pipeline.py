@@ -253,7 +253,7 @@ def _sample_digest(training):
 
 
 def _validate_options(sample_target, spacing, neg_ratio, built_prob_threshold, eval_negative_fraction,
-                      select_trees, select_fraction, fast, n_jobs):
+                      select_trees, select_fraction, fast, n_jobs, ablation_trees=None):
     if neg_ratio < 1 or neg_ratio >= sample_target:
         raise ValueError("--neg-ratio must be positive and smaller than the sample target.")
     if not 2 <= sample_target <= 20_000 or not np.isfinite(spacing) or spacing < 10:
@@ -262,6 +262,8 @@ def _validate_options(sample_target, spacing, neg_ratio, built_prob_threshold, e
         raise ValueError("--built-prob-threshold must be in (0, 1].")
     if not 0 < eval_negative_fraction <= 1:
         raise ValueError("--eval-negative-fraction must be in (0, 1].")
+    if ablation_trees is not None and ablation_trees < 1:
+        raise ValueError("--ablation-trees must be positive.")
     if select_trees is not None and select_trees < 1:
         raise ValueError("--select-trees must be positive.")
     if not 0 < select_fraction <= 1:
@@ -277,10 +279,10 @@ def run_forecast(inputs: Path, output: Path, *, sample_target=5000, spacing=30.,
                  patrol_roads=None, n_jobs=-1, select_trees=None, select_fraction=1., fast=False,
                  skip_benchmarks=False, skip_block_sensitivity=False, eval_negative_fraction=1.,
                  persistence=False, built_prob_threshold=None, extra_features=False, neg_ratio=1, ensemble=False,
-                 refit_final=False, halving=False, _publish_manifest=True):
+                 refit_final=False, halving=False, ablation_trees=None, skip_ablations=False, _publish_manifest=True):
     """Read local forecast inputs and write a completion manifest last."""
     _validate_options(sample_target, spacing, neg_ratio, built_prob_threshold, eval_negative_fraction,
-                      select_trees, select_fraction, fast, n_jobs)
+                      select_trees, select_fraction, fast, n_jobs, ablation_trees)
     if fast:
         sample_target = min(sample_target, 600)
         select_trees = min(select_trees, 100) if select_trees else 75
@@ -298,7 +300,9 @@ def run_forecast(inputs: Path, output: Path, *, sample_target=5000, spacing=30.,
                  "forecast_model": "refit_through_2026" if refit_final else MAIN,
                  "evaluation_model": MAIN, "ensemble": ensemble, "neg_ratio": neg_ratio, "extra_features": extra_features, "persistent_labels": persistence, "built_prob_threshold": built_prob_threshold,
                  "eval_negative_fraction": eval_negative_fraction, "benchmarks": "skipped" if skip_benchmarks else "completed",
-                 "block_sensitivity": "skipped" if skip_block_sensitivity else "completed"}
+                 "block_sensitivity": "skipped" if skip_block_sensitivity else "completed",
+                 "ablations": "skipped" if skip_benchmarks or skip_ablations else "completed",
+                 "ablation_trees": ablation_trees}
     LOGGER.info("Random Forest workers: %s", workers)
     if (output / MANIFEST).exists():
         raise ValueError(f"Forecast output already exists at {output}. Choose a new output folder.")
@@ -343,7 +347,8 @@ def run_forecast(inputs: Path, output: Path, *, sample_target=5000, spacing=30.,
                       THREE: (forest(three_params, n_jobs=workers).fit(three.x, three.y), None)}
         with measure("fit_benchmarks"):
             if not skip_benchmarks:
-                models.update(fit_benchmarks(training, names, params, n_jobs=workers))
+                models.update(fit_benchmarks(training, names, params, n_jobs=workers, ablation_trees=ablation_trees,
+                                             skip_ablations=skip_ablations))
         spatial_cv = {MAIN: cv, THREE: three_cv}
         if ensemble:
             with measure("ensemble"):
@@ -507,6 +512,8 @@ def main():
     parser.add_argument("--ensemble", action="store_true", help="Evaluate a calibrated RF+HGB probability average.")
     parser.add_argument("--refit-final", action="store_true", help="Refit the forecast estimator with outcomes through 2026 after writing the clean TEST reports.")
     parser.add_argument("--halving", action="store_true", help="Screen RF candidates at quarter rows/trees, then compare the best two.")
+    parser.add_argument("--ablation-trees", type=int, help="Override the number of trees in each feature-removal forest.")
+    parser.add_argument("--skip-ablations", action="store_true", help="Skip the feature-removal forests.")
     args = parser.parse_args()
     logging.basicConfig(level=logging.INFO, format="%(levelname)s %(message)s")
     if args.output.exists() and any(args.output.iterdir()):
@@ -519,7 +526,8 @@ def main():
         parser.error("--official-esz is valid only in live mode. Precomputed runs use their bundle boundary.")
     try:
         _validate_options(args.samples, args.spacing_m, args.neg_ratio, args.built_prob_threshold,
-                          args.eval_negative_fraction, args.select_trees, args.select_fraction, args.fast, args.n_jobs)
+                          args.eval_negative_fraction, args.select_trees, args.select_fraction, args.fast, args.n_jobs,
+                          args.ablation_trees)
     except ValueError as exc:
         parser.error(str(exc))
     inputs = args.inputs or args.output / "inputs"
@@ -544,6 +552,7 @@ def main():
                                             eval_negative_fraction=args.eval_negative_fraction,
                                             persistence=args.persistent_labels, built_prob_threshold=args.built_prob_threshold,
                                             extra_features=args.extra_features, neg_ratio=args.neg_ratio, ensemble=args.ensemble, refit_final=args.refit_final, halving=args.halving,
+                                            ablation_trees=args.ablation_trees, skip_ablations=args.skip_ablations,
                                             _publish_manifest=False)
         recorder.write(args.output)
         write_json(args.output / MANIFEST, manifest)

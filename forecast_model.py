@@ -382,7 +382,7 @@ class AveragedClassifier(ClassifierMixin, BaseEstimator):
         return (self.rf_.predict_proba(x) + self.hgb_.predict_proba(x)) / 2
 
 
-def fit_benchmarks(data, names, params, *, n_jobs=2):
+def fit_benchmarks(data, names, params, *, n_jobs=2, ablation_trees=None, skip_ablations=False):
     """Refit all comparisons on precisely the training cohorts used by the RF."""
     all_columns = list(range(len(names)))
     definitions = {
@@ -392,9 +392,12 @@ def fit_benchmarks(data, names, params, *, n_jobs=2):
     for feature in ("d_road", "d_edge"):
         if feature in names:
             definitions[feature + "_only"] = (make_pipeline(StandardScaler(), LogisticRegression(max_iter=400)), [names.index(feature)])
-    for feature in ("d_road", "d_edge", "d_built", "d_boundary", "slope", "hist_loss_rate"):
-        if feature in names:
-            definitions["without_" + feature] = (forest(params, n_jobs=n_jobs), [i for i, name in enumerate(names) if name != feature])
+    if not skip_ablations:
+        ablation_params = params if ablation_trees is None else {**params, "n_estimators": ablation_trees}
+        for feature in ("d_road", "d_edge", "d_built", "d_boundary", "slope", "hist_loss_rate"):
+            if feature in names:
+                columns = [i for i, name in enumerate(names) if name != feature]
+                definitions["without_" + feature] = (forest(ablation_params, n_jobs=n_jobs), columns)
     return {name: (model.fit(data.x[:, columns], data.y), columns) for name, (model, columns) in definitions.items()}
 
 
