@@ -277,7 +277,7 @@ def run_forecast(inputs: Path, output: Path, *, sample_target=5000, spacing=30.,
                  patrol_roads=None, n_jobs=-1, select_trees=None, select_fraction=1., fast=False,
                  skip_benchmarks=False, skip_block_sensitivity=False, eval_negative_fraction=1.,
                  persistence=False, built_prob_threshold=None, extra_features=False, neg_ratio=1, ensemble=False,
-                 refit_final=False, _publish_manifest=True):
+                 refit_final=False, halving=False, _publish_manifest=True):
     """Read local forecast inputs and write a completion manifest last."""
     _validate_options(sample_target, spacing, neg_ratio, built_prob_threshold, eval_negative_fraction,
                       select_trees, select_fraction, fast, n_jobs)
@@ -291,7 +291,7 @@ def run_forecast(inputs: Path, output: Path, *, sample_target=5000, spacing=30.,
     cv_workers = min(6, max(1, cores - 1)) if n_jobs == -1 else workers
     skip_benchmarks = skip_benchmarks or fast
     skip_block_sensitivity = skip_block_sensitivity or fast
-    execution = {"n_jobs": workers, "requested_n_jobs": n_jobs, "cv_workers": cv_workers,
+    execution = {"n_jobs": workers, "requested_n_jobs": n_jobs, "cv_workers": cv_workers, "halving": halving,
                  "training_label_rule": {"endpoint": "built_probability" if built_prob_threshold is not None else "argmax",
                                          "threshold": built_prob_threshold, "require_persistence": persistence},
                  "test_label_rule": "argmax_endpoint", "fast": fast, "select_trees": select_trees, "select_fraction": select_fraction,
@@ -328,7 +328,7 @@ def run_forecast(inputs: Path, output: Path, *, sample_target=5000, spacing=30.,
     with threadpool_limits(limits=min(workers, 2)):
         with measure("select_forest"):
             selection = {"n_jobs": workers, "select_trees": select_trees,
-                         "select_fraction": select_fraction, "with_oof": True, "fold_jobs": cv_workers}
+                         "select_fraction": select_fraction, "with_oof": True, "fold_jobs": cv_workers, "halving": halving}
             params, cv, main_oof = select_forest(training, block_size, **selection)
             three_params, three_cv, three_oof = select_forest(three, block_size, **selection)
             if fast:
@@ -506,6 +506,7 @@ def main():
     parser.add_argument("--neg-ratio", type=int, default=1, help="Negatives per positive after spatial thinning (default 1).")
     parser.add_argument("--ensemble", action="store_true", help="Evaluate a calibrated RF+HGB probability average.")
     parser.add_argument("--refit-final", action="store_true", help="Refit the forecast estimator with outcomes through 2026 after writing the clean TEST reports.")
+    parser.add_argument("--halving", action="store_true", help="Screen RF candidates at quarter rows/trees, then compare the best two.")
     args = parser.parse_args()
     logging.basicConfig(level=logging.INFO, format="%(levelname)s %(message)s")
     if args.output.exists() and any(args.output.iterdir()):
@@ -542,7 +543,7 @@ def main():
                                             skip_block_sensitivity=args.skip_block_sensitivity,
                                             eval_negative_fraction=args.eval_negative_fraction,
                                             persistence=args.persistent_labels, built_prob_threshold=args.built_prob_threshold,
-                                            extra_features=args.extra_features, neg_ratio=args.neg_ratio, ensemble=args.ensemble, refit_final=args.refit_final,
+                                            extra_features=args.extra_features, neg_ratio=args.neg_ratio, ensemble=args.ensemble, refit_final=args.refit_final, halving=args.halving,
                                             _publish_manifest=False)
         recorder.write(args.output)
         write_json(args.output / MANIFEST, manifest)

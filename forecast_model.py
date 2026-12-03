@@ -225,47 +225,69 @@ def crossfit(estimator, data, folds, columns=None, *, fold_jobs=1):
     return _fold_scores(data.y, folds, probabilities)
 
 
+def _subsample_folds(y, folds, fraction):
+    if fraction == 1:
+        return folds
+    rng = np.random.default_rng(SEED)
+    subsets = []
+    for train, valid in folds:
+        pieces = []
+        for label in (0, 1):
+            group = train[y[train] == label]
+            size = int(np.ceil(len(group) * fraction))
+            pieces.append(rng.choice(group, size, replace=False))
+        subsets.append((np.sort(np.concatenate(pieces)), valid))
+    return subsets
+
+
+def objective_summary(folds):
+    pr = [row["pr_auc"] for row in folds]
+    capture = [row["top_10_capture"] for row in folds]
+    objectives = (np.asarray(pr) + capture) / 2
+    return {"pr_auc": float(np.mean(pr)), "top_10_capture": float(np.mean(capture)),
+            "objective": float((np.mean(pr) + np.mean(capture)) / 2), "objective_std": float(np.std(objectives)),
+            "folds": folds}
+
+
+def _score_candidates(data, folds, spaces, budgets, jobs, fold_jobs, fraction):
+    estimators = [forest({**params, "n_estimators": budget}, n_jobs=jobs)
+                  for params, budget in zip(spaces, budgets, strict=True)]
+    predictions = _candidate_predictions(estimators, data, folds, fold_jobs=fold_jobs)
+    outcomes = []
+    for i, params in enumerate(spaces):
+        start = i * len(folds)
+        keep, p, scores = _fold_scores(data.y, folds, predictions[start:start + len(folds)])
+        row = {"params": params, **objective_summary(scores), "pooled_oof": model_metrics(data.y[keep], p)}
+        if budgets[i] != params["n_estimators"] or fraction < 1:
+            row.update(selection_trees=budgets[i], selection_fraction=fraction)
+        outcomes.append((row, keep, p))
+    return outcomes
+
+
 def select_forest(data, block_size, *, n_jobs=2, select_trees=None, select_fraction=1., with_oof=False,
-                  fold_jobs=1):
+                  fold_jobs=1, halving=False, candidates=CANDIDATES):
     """Tune on training cohorts only, with equal weight on PR and top-10 capture."""
     folds = buffered_folds(data, block_size)
     if len(folds) < 2:
         raise ValueError("Forecast training needs at least two usable buffered spatial folds.")
-    selection_folds = folds
-    if select_fraction < 1:
-        rng = np.random.default_rng(SEED)
-        selection_folds = []
-        for train, valid in folds:
-            pieces = []
-            for label in (0, 1):
-                group = train[data.y[train] == label]
-                size = int(np.ceil(len(group) * select_fraction))
-                pieces.append(rng.choice(group, size, replace=False))
-            selection_folds.append((np.sort(np.concatenate(pieces)), valid))
-    results = []
-    best = None
-    oof = None
-    candidates = [{**params, "n_estimators": min(params["n_estimators"], select_trees or params["n_estimators"])}
-                  for params in CANDIDATES]
-    predictions = _candidate_predictions([forest(candidate, n_jobs=n_jobs) for candidate in candidates],
-                                         data, selection_folds, fold_jobs=fold_jobs)
-    for index, (params, candidate) in enumerate(zip(CANDIDATES, candidates, strict=True)):
-        start = index * len(selection_folds)
-        keep, p, scores = _fold_scores(data.y, selection_folds, predictions[start:start + len(selection_folds)])
-        metrics = model_metrics(data.y[keep], p)
-        pr = float(np.mean([row["pr_auc"] for row in scores]))
-        capture = float(np.mean([row["top_10_capture"] for row in scores]))
-        row = {"params": params, "pr_auc": pr, "top_10_capture": capture,
-               "objective": (pr + capture) / 2, "folds": scores, "pooled_oof": metrics}
-        if candidate != params or select_fraction < 1:
-            row["selection_trees"] = candidate["n_estimators"]
-            row["selection_fraction"] = select_fraction
-        results.append(row)
-        if best is None or row["objective"] > best["objective"]:
-            best = row
-            # The exact full-count OOF scores can serve calibration without repeating the fits.
-            oof = (keep, p) if with_oof and candidate == params and select_fraction == 1 else None
+    budgets = [min(params["n_estimators"], select_trees or params["n_estimators"]) for params in candidates]
+    screened = None
+    if halving:
+        fraction = select_fraction * .25
+        screened = _score_candidates(data, _subsample_folds(data.y, folds, fraction), candidates,
+                                     [(trees + 3) // 4 for trees in budgets], n_jobs, fold_jobs, fraction)
+        survivors = sorted(sorted(range(len(candidates)), key=lambda i: -screened[i][0]["objective"])[:2])
+        candidates = [candidates[i] for i in survivors]
+        budgets = [budgets[i] for i in survivors]
+    final = _score_candidates(data, _subsample_folds(data.y, folds, select_fraction), candidates,
+                              budgets, n_jobs, fold_jobs, select_fraction)
+    winner = max(range(len(final)), key=lambda i: final[i][0]["objective"])
+    best, keep, p = final[winner]
+    results = [entry[0] for entry in final]
+    if screened:
+        results[0]["halving_screen"] = [entry[0] for entry in screened]
     if with_oof:
+        oof = (keep, p) if budgets[winner] == best["params"]["n_estimators"] and select_fraction == 1 else None
         return best["params"], results, oof
     return best["params"], results
 
