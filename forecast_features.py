@@ -10,7 +10,7 @@ import numpy as np
 import rasterio
 from rasterio.features import rasterize
 from rasterio.windows import Window
-from scipy.ndimage import distance_transform_edt
+from scipy.ndimage import distance_transform_edt, uniform_filter
 
 from feature_policy import assert_features_precede_t0
 from forecast_data import BUILT, BUILT_PROB_BAND, NODATA, TREE, annual_path
@@ -22,6 +22,12 @@ DISTANCE_LIMIT = 20_000
 FEATURES = ("d_edge", "d_built", "d_boundary", "slope", "elevation", "aspect_sin", "aspect_cos",
             "hist_loss_rate", "ndvi", "nbr", "bsi", "ndvi_trend", "ndvi_std", "nbr_trend",
             "nbr_std", "bsi_trend", "bsi_std", "history_years", "rain_anomaly", "horizon_years")
+
+
+NEIGHBORHOODS = (100, 250, 500)
+EXTRA_FEATURES = (*(f"built_fraction_{size}m" for size in NEIGHBORHOODS),
+                  *(f"forest_loss_rate_{size}m" for size in NEIGHBORHOODS),
+                  "ndvi_slope_last_3", "ndvi_declines_last_3", "anchor_toa")
 
 
 def read_roads(path: Path | None):
@@ -41,7 +47,7 @@ def read_roads(path: Path | None):
     return roads
 
 
-def feature_dates(anchor: int, road_day: str | None = None):
+def feature_dates(anchor: int, road_day: str | None = None, *, extra_features=False):
     """Use an exclusive May 1 cutoff after the anchor's dry season."""
     cutoff = f"{anchor}-05-01"
     earlier = max(2016, anchor - 5)
@@ -58,6 +64,18 @@ def feature_dates(anchor: int, road_day: str | None = None):
         periods[key] = {"name": key, "temporal_scope": "static"}
     if road_day:
         periods["d_road"] = {"name": "d_road", "start": road_day, "end": road_day}
+    if extra_features:
+        for name in EXTRA_FEATURES:
+            if name.startswith("forest_loss_rate_") and anchor < 2018:
+                periods[name] = {"name": name, "temporal_scope": "static"}
+            else:
+                start = anchor
+                end = anchor
+                if name.startswith("forest_loss_rate_"):
+                    start, end = anchor - 2, anchor - 1
+                elif name.startswith("ndvi_"):
+                    start = max(2016, anchor - 2)
+                periods[name] = {"name": name, "start": f"{start}-01-01", "end": f"{end}-04-30"}
     assert_features_precede_t0(periods.values(), cutoff)
     return periods
 
@@ -125,9 +143,51 @@ def _prior_features(root, anchor, pixels):
     return rate, trends, std, count, early_toa
 
 
-def anchor_predictors(root, year, profile, mask, boundary, road=None):
+def _neighborhood_ratio(numerator, denominator, size, pixels):
+    # Window widths are approximately 100, 250 and 500 m on the 10 m grid.
+    width = (size // 10) | 1
+    count = uniform_filter(np.asarray(denominator, dtype="float32"), size=width, mode="constant")[pixels]
+    events = uniform_filter(np.asarray(numerator, dtype="float32"), size=width, mode="constant")[pixels]
+    return np.divide(events, count, out=np.full_like(events, -1), where=count > 0)
+
+
+def _extra_predictors(root, year, pixels, inside, known_cover, current_cover, ndvi, toa):
+    """Neighborhood context and recent NDVI history available by the anchor."""
+    built = known_cover & (current_cover == BUILT)
+    columns = [_neighborhood_ratio(built, known_cover, width, pixels) for width in NEIGHBORHOODS]
+    history = []
+    for prior in range(max(2016, year - 2), year):
+        with rasterio.open(annual_path(root, prior)) as source:
+            cover = source.read(10)
+            red, nir = source.read((1, 2))[:, pixels[0], pixels[1]]
+        valid = np.isfinite(red) & np.isfinite(nir) & (red != NODATA) & (nir != NODATA)
+        history.append((cover, _ratio(nir, red), valid))
+    if len(history) == 2:
+        earlier, recent = history[0][0], history[1][0]
+        eligible = inside & (earlier == TREE) & np.isin(recent, np.arange(9))
+        loss = eligible & (recent != TREE)
+        columns.extend(_neighborhood_ratio(loss, eligible, width, pixels) for width in NEIGHBORHOODS)
+    else:
+        columns.extend(np.full(len(ndvi), -1, dtype="float32") for _ in NEIGHBORHOODS)
+
+    # If an intermediate season is missing, use the actual time between the two observed seasons.
+    previous = ndvi
+    slope = np.zeros_like(ndvi)
+    declines = np.zeros_like(ndvi)
+    if history:
+        _, previous, valid = history[-1]
+        slope[valid] = ndvi[valid] - previous[valid]
+        declines += valid & (ndvi < previous)
+    if len(history) == 2:
+        _, older, older_valid = history[0]
+        slope[older_valid] = (ndvi[older_valid] - older[older_valid]) / 2
+        declines += valid & older_valid & (previous < older)
+    return [*columns, slope, declines, toa]
+
+
+def anchor_predictors(root, year, profile, mask, boundary, road=None, *, extra_features=False):
     road_day, road_path = road or (None, None)
-    dates = feature_dates(year, road_day)
+    dates = feature_dates(year, road_day, extra_features=extra_features)
     with rasterio.open(annual_path(root, year)) as source:
         image = source.read()
     available = mask & _valid_spectrum(image) & np.isfinite(image[5:9]).all(axis=0)
@@ -140,9 +200,11 @@ def anchor_predictors(root, year, profile, mask, boundary, road=None):
                                all_touched=True).astype(bool)
     distances = [_distance(cells, pixels) for cells in (edges, known_cover & (image[9] == BUILT), boundary_cells)]
     anchor = image[:, pixels[0], pixels[1]]
+    ndvi, nbr, bsi = _indices(anchor)
+    extras = (_extra_predictors(root, year, pixels, mask, known_cover, image[9], ndvi, anchor[8])
+              if extra_features else [])
     del image
     rate, trends, std, history_count, early_toa = _prior_features(root, year, pixels)
-    ndvi, nbr, bsi = _indices(anchor)
     aspect = np.deg2rad(anchor[7])
     rain = anchor[10]
     if not (np.isfinite(rain) & (rain != NODATA)).all():
@@ -154,6 +216,7 @@ def anchor_predictors(root, year, profile, mask, boundary, road=None):
         road_cells = rasterize(frame.geometry, out_shape=mask.shape, transform=profile["transform"],
                                all_touched=True).astype(bool)
         columns.append(_distance(road_cells, pixels))
+    columns.extend(extras)
     transform = profile["transform"]
     xy = np.column_stack((transform.c + (pixels[1] + .5) * 10, transform.f - (pixels[0] + .5) * 10))
     return np.column_stack(columns).astype("float32"), xy, pixels, (anchor[8] == 1) | early_toa, dates

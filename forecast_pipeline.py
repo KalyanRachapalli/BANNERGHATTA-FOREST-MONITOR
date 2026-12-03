@@ -35,6 +35,7 @@ from forecast_data import (
     write_json,
 )
 from forecast_features import (
+    EXTRA_FEATURES,
     FEATURES,
     TEST,
     TRAIN,
@@ -77,14 +78,15 @@ def _write_csv(path, rows):
 
 @timed("train_samples")
 def _train_samples(root, profile, inside, geometry, roads, sample_target, spacing, *,
-                   persistence=False, built_prob_threshold=None):
+                   persistence=False, built_prob_threshold=None, extra_features=False):
     arrays, counts, dates = [], [], {}
+    feature_options = {"extra_features": True} if extra_features else {}
     by_anchor = {}
     for anchor, end in TRAIN:
         by_anchor.setdefault(anchor, []).append(end)
     horizon_col = FEATURES.index("horizon_years")
     for anchor, endpoints in sorted(by_anchor.items()):
-        x, xy, pixels, _, dates[str(anchor)] = anchor_predictors(root, anchor, profile, inside, geometry, roads.get(anchor))
+        x, xy, pixels, _, dates[str(anchor)] = anchor_predictors(root, anchor, profile, inside, geometry, roads.get(anchor), **feature_options)
         for end in endpoints:
             label_counts = {}
             eligible, endpoint_labels, _ = labeled_outcomes(
@@ -113,13 +115,15 @@ def _train_samples(root, profile, inside, geometry, roads, sample_target, spacin
 
 
 @timed("evaluate")
-def _evaluate(root, profile, inside, geometry, roads, models, calibration, dates, *, negative_fraction=1.):
+def _evaluate(root, profile, inside, geometry, roads, models, calibration, dates, *,
+              negative_fraction=1., extra_features=False):
     cohorts, summary, details = [], [], {"gain_lift": [], "reliability": [], "toa_fallback": []}
     pooled = {name: [] for name in models}
     pooled_truth, pooled_weights = [], []
+    feature_options = {"extra_features": True} if extra_features else {}
     for anchor, end in TEST:
         label = f"{anchor}->{end}"
-        x, _, pixels, toa, dates[str(anchor)] = anchor_predictors(root, anchor, profile, inside, geometry, roads.get(anchor))
+        x, _, pixels, toa, dates[str(anchor)] = anchor_predictors(root, anchor, profile, inside, geometry, roads.get(anchor), **feature_options)
         observed, labels, endpoint_toa = labeled_outcomes(root, end, pixels)
         y = labels[observed]
         fallback = (toa | endpoint_toa)[observed]
@@ -226,7 +230,7 @@ def _write_raster(path, profile, bands, descriptions, provenance, cache_key):
 def run_forecast(inputs: Path, output: Path, *, sample_target=5000, spacing=30., road_history=None,
                  patrol_roads=None, n_jobs=-1, select_trees=None, select_fraction=1., fast=False,
                  skip_benchmarks=False, skip_block_sensitivity=False, eval_negative_fraction=1.,
-                 persistence=False, built_prob_threshold=None):
+                 persistence=False, built_prob_threshold=None, extra_features=False):
     """Read local forecast inputs and write a completion manifest last."""
     if not 2 <= sample_target <= 20_000 or not np.isfinite(spacing) or spacing < 10:
         raise ValueError("Use 2–20,000 samples per cohort and a minimum spacing of at least 10 m.")
@@ -250,7 +254,7 @@ def run_forecast(inputs: Path, output: Path, *, sample_target=5000, spacing=30.,
     skip_benchmarks = skip_benchmarks or fast
     skip_block_sensitivity = skip_block_sensitivity or fast
     execution = {"n_jobs": workers, "fast": fast, "select_trees": select_trees, "select_fraction": select_fraction,
-                 "persistent_labels": persistence, "built_prob_threshold": built_prob_threshold,
+                 "extra_features": extra_features, "persistent_labels": persistence, "built_prob_threshold": built_prob_threshold,
                  "eval_negative_fraction": eval_negative_fraction, "benchmarks": "skipped" if skip_benchmarks else "completed",
                  "block_sensitivity": "skipped" if skip_block_sensitivity else "completed"}
     LOGGER.info("Random Forest workers: %s", workers)
@@ -268,9 +272,10 @@ def run_forecast(inputs: Path, output: Path, *, sample_target=5000, spacing=30.,
             patrol_roads = roads[2026][1]
         if patrol_roads is None and (inputs / "osm_roads.geojson").is_file():
             patrol_roads = inputs / "osm_roads.geojson"
-        names = (*FEATURES, "d_road") if roads else FEATURES
+        names = (*FEATURES, *(("d_road",) if roads else ()), *(EXTRA_FEATURES if extra_features else ()))
     training, counts, dates = _train_samples(inputs, profile, inside, geometry, roads, sample_target, spacing,
-                                            persistence=persistence, built_prob_threshold=built_prob_threshold)
+                                            persistence=persistence, built_prob_threshold=built_prob_threshold,
+                                            extra_features=extra_features)
     three = training.subset(training.horizon == 3)
     three_rows = [row for row in counts if row["horizon"] == 3]
     area_rate = sum(row["positives"] for row in three_rows) / max(1, sum(row["observed"] for row in three_rows))
@@ -298,9 +303,10 @@ def run_forecast(inputs: Path, output: Path, *, sample_target=5000, spacing=30.,
             sensitivity = ([{"block_m": size, "status": "skipped"} for size in (1000, 2000, 5000)]
                            if skip_block_sensitivity else block_sensitivity(training, params, n_jobs=workers))
         cohorts, pooled, summary, details = _evaluate(inputs, profile, inside, geometry, roads, models, calibrators, dates,
-                                                       negative_fraction=eval_negative_fraction)
+                                                       negative_fraction=eval_negative_fraction, extra_features=extra_features)
         with measure("forecast_inference"):
-            x, _, pixels, _, dates["2026"] = anchor_predictors(inputs, 2026, profile, inside, geometry, roads.get(2026))
+            x, _, pixels, _, dates["2026"] = anchor_predictors(inputs, 2026, profile, inside, geometry, roads.get(2026),
+                                                                            extra_features=extra_features)
             if not len(x):
                 raise ValueError("The 2026 composite contains no eligible standing forest.")
             x[:, FEATURES.index("horizon_years")] = 3
@@ -414,6 +420,7 @@ def main():
                         help="Fraction of held-out negatives scored per reflectance stratum; metrics are weighted.")
     parser.add_argument("--persistent-labels", action="store_true", help="Require positive training outcomes to persist into the next eligible year when available.")
     parser.add_argument("--built-prob-threshold", type=float, help="Use the annual built_probability band to define training labels.")
+    parser.add_argument("--extra-features", action="store_true", help="Add spatial neighborhoods, recent NDVI trends and the anchor reflectance source.")
     args = parser.parse_args()
     logging.basicConfig(level=logging.INFO, format="%(levelname)s %(message)s")
     if args.output.exists() and any(args.output.iterdir()):
@@ -444,7 +451,8 @@ def main():
                                             fast=args.fast, skip_benchmarks=args.skip_benchmarks,
                                             skip_block_sensitivity=args.skip_block_sensitivity,
                                             eval_negative_fraction=args.eval_negative_fraction,
-                                            persistence=args.persistent_labels, built_prob_threshold=args.built_prob_threshold)
+                                            persistence=args.persistent_labels, built_prob_threshold=args.built_prob_threshold,
+                                            extra_features=args.extra_features)
     except (EarthEngineSetupError, OSError, ValueError) as exc:
         parser.error(str(exc))
     finally:
