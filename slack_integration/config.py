@@ -102,8 +102,13 @@ class Settings:
         return datetime.combine(day, end, self.timezone).replace(fold=1).timestamp()
 
 
+def environment() -> dict[str, str]:
+    values = {**_dotenv(ROOT / ".env"), **os.environ}
+    return {name: value.strip() for name, value in values.items() if name.startswith("SLACK_")}
+
+
 def load_settings(*, preview: bool = False) -> Settings:
-    merged = {**_dotenv(ROOT / ".env"), **os.environ}
+    merged = environment()
 
     def get(key: str, default: str = "") -> str:
         return merged.get(f"SLACK_{key}", default).strip()
@@ -150,3 +155,12 @@ def load_settings(*, preview: bool = False) -> Settings:
         privacy=privacy,
         allow_exact=allow_exact,
     )
+
+
+def health_status() -> str:
+    try:
+        if environment().get("SLACK_ENABLED") != "1":
+            return "disabled"
+        return "enabled" if load_settings().active else "error"
+    except (OSError, ValueError, KeyError):
+        return "error"
