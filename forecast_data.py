@@ -47,6 +47,15 @@ LOGGER = logging.getLogger(__name__)
 def write_json(path: Path, payload) -> None:
     with atomic_path(path) as temporary:
         temporary.write_text(json.dumps(payload, indent=2, allow_nan=False), encoding="utf-8")
+    if path.name == "forecast_manifest.json":
+        from time import perf_counter
+
+        from performance import _active
+        from slack_integration.notify import completed
+
+        recorder = _active.get()
+        seconds = perf_counter() - recorder.start if recorder is not None else None
+        completed(path.parent, path.name, seconds=seconds)
 
 
 def _export_year(ee, region, year, climatology, *, include_built_probability=False, include_band_toa=False):

@@ -38,14 +38,25 @@ def _send(settings: Settings, outbox: Outbox, job: Job, render, client) -> None:
     if job.receipt is None:
         parent = outbox.thread(job.run_id, target.channel) if target.channel else None
         ts = client.post(target, delivery.message, parent)
-        receipt = {"thread_ts": parent or ts, "channel": target.channel}
+        receipt = {"thread_ts": parent or ts, "channel": target.channel, "message_ts": ts}
         outbox.checkpoint(job, receipt, target.channel)
     else:
         receipt = job.receipt
     if delivery.attachments and target.channel:
         if receipt["channel"] != target.channel or not receipt["thread_ts"]:
             raise DeliveryError("attachment destination changed")
-        client.upload(target, delivery.attachments, receipt["thread_ts"])
+        if "file_links" not in receipt:
+            links = client.upload(target, delivery.attachments, receipt["thread_ts"])
+            receipt = {**receipt, "file_links": links or {}}
+            outbox.checkpoint(job, receipt, target.channel)
+        if receipt["file_links"] and receipt.get("message_ts"):
+            blocks = list(delivery.message["blocks"])
+            buttons = [{"type": "button", "text": {"type": "plain_text", "text": f"Download {extension.upper()}"},
+                        "url": receipt["file_links"][f"patrol-1km.{extension}"], "action_id": f"download_{extension}"}
+                       for extension in ("gpx", "kml") if f"patrol-1km.{extension}" in receipt["file_links"]]
+            if buttons:
+                blocks.append({"type": "actions", "elements": buttons})
+                client.update(target, {**delivery.message, "blocks": blocks}, receipt["message_ts"])
 
 
 def work_once(settings: Settings, outbox: Outbox, render, client, *, clock=time.time) -> bool:

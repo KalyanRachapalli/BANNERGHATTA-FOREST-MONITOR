@@ -1,0 +1,85 @@
+"""Preview completed runs or deliver queued Slack notifications."""
+from __future__ import annotations
+
+import argparse
+import logging
+import sqlite3
+from pathlib import Path
+from time import sleep
+
+from .client import SlackClient
+from .config import load_settings
+from .delivery import dry_run, work_once
+from .messages import ARCHIVE, FORECAST, LIVE, render
+from .notify import descriptor, enqueue, job_for
+from .outbox import Outbox
+
+LOG = logging.getLogger(__name__)
+
+
+def main(argv=None) -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    commands = parser.add_subparsers(dest="command", required=True)
+    manual = commands.add_parser("notify", help="Preview or queue a saved run.")
+    manual.add_argument("directory", type=Path)
+    manual.add_argument("--dry-run", action="store_true", help="Print the card and files without side effects.")
+    manual.add_argument("--patrol-only", action="store_true")
+    manual.add_argument("--force", action="store_true", help="Requeue a prior delivery outside normal deduplication.")
+    locate = commands.add_parser("locate", help="Find a run directory from the Slack log reference. Local use only.")
+    locate.add_argument("run_id")
+    worker = commands.add_parser("worker", help="Deliver pending notifications from the local queue.")
+    worker.add_argument("--once", action="store_true", help="Process at most one eligible job.")
+    args = parser.parse_args(argv)
+    logging.basicConfig(level=logging.INFO, format="%(levelname)s %(message)s")
+    try:
+        settings = load_settings(preview=args.command == "locate" or (args.command == "notify" and args.dry_run))
+        if args.command == "locate":
+            directory = Outbox(settings.outbox).run_directory(args.run_id) if settings.outbox.is_file() else None
+            if directory is None:
+                parser.error("That log reference is absent from the local Slack queue.")
+            print(directory)
+            for name in ("worker.log", "worker_failure.json", "run_timings.json", "stage_timings.json"):
+                if (directory / name).is_file():
+                    print(f"  {name}")
+            return 0
+        if args.command == "notify":
+            artifact = next((name for name in (FORECAST, ARCHIVE, LIVE) if (args.directory / name).is_file()), None)
+            if artifact is None:
+                parser.error("Choose a completed forecast or historical run directory.")
+            if args.patrol_only and artifact != FORECAST:
+                parser.error("Patrol digests require a completed forecast.")
+            events = ("patrol",) if args.patrol_only else ("finished", "patrol") if artifact == FORECAST else ("finished",)
+            jobs = [job_for(event, descriptor(args.directory, artifact)) for event in events]
+            if args.dry_run:
+                for job in jobs:
+                    delivery = render(job, settings)
+                    if settings.destination(job.purpose).webhook and not settings.destination(job.purpose).channel:
+                        delivery.attachments.clear()
+                    print(dry_run(delivery, job.purpose))
+                return 0
+            if not settings.active:
+                parser.error("Slack is disabled. Configure a destination or use --dry-run.")
+            print(f"Queued {enqueue(settings, jobs, force=args.force)} Slack notification(s).")
+            return 0
+        if not settings.active:
+            print("Slack is disabled.")
+            return 0
+        outbox, client = Outbox(settings.outbox), SlackClient(settings)
+        while True:
+            try:
+                attempted = work_once(settings, outbox, lambda job: render(job, settings), client)
+            except sqlite3.Error:
+                LOG.warning("Slack outbox is temporarily unavailable")
+                attempted = False
+            if args.once:
+                return 0
+            if not attempted:
+                sleep(2)
+    except KeyboardInterrupt:
+        return 130
+    except (ValueError, sqlite3.Error, OSError, KeyError, RuntimeError):
+        parser.error("Slack configuration, queue, or saved artifacts could not be read. Check the local setup guide.")
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

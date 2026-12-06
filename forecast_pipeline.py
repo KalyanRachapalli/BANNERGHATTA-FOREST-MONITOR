@@ -84,6 +84,8 @@ from forecast_uncertainty import paired_intervals, pooled_intervals
 from gee_pipeline import EarthEngineSetupError
 from performance import StageRecorder, _active, measure, timed
 from run_metadata import _sha256
+from slack_integration import notify as slack_notify
+from slack_integration.messages import FORECAST as SLACK_FORECAST
 
 LOGGER = logging.getLogger(__name__)
 DISCLAIMER = "Verify on the ground before action. Probabilities estimate the satellite-derived forest-to-built conversion proxy."
@@ -694,9 +696,15 @@ def main():
                                             feature_study=args.feature_study, toa_study=args.toa_study,
                                             label_study=args.label_study, _publish_manifest=False)
         recorder.write(args.output)
-        write_json(args.output / MANIFEST, manifest)
-    except (EarthEngineSetupError, OSError, ValueError) as exc:
-        parser.error(str(exc))
+        with measure("publish"):
+            write_json(args.output / MANIFEST, manifest)
+    except (Exception, KeyboardInterrupt) as exc:
+        slack_notify.failed(args.output, SLACK_FORECAST, recorder.failure_stage(exc),
+                            event="cancelled" if isinstance(exc, KeyboardInterrupt) else "failed",
+                            period=(2026, 2029), synthetic=args.mode == "synthetic")
+        if isinstance(exc, (EarthEngineSetupError, OSError, ValueError)):
+            parser.error(str(exc))
+        raise
     finally:
         _active.reset(token)
     print(f"[{manifest['provenance']}] 2026–2029 forecast: {args.output.resolve()}")

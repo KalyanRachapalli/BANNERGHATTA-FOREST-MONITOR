@@ -91,5 +91,19 @@ class SlackClient:
             connection.close()
         return None
 
-    def upload(self, target: Destination, attachments: list[dict], thread_ts: str) -> None:
-        self._api("files_upload_v2", channel=target.channel, thread_ts=thread_ts, file_uploads=attachments)
+    def upload(self, target: Destination, attachments: list[dict], thread_ts: str) -> dict[str, str]:
+        response = self._api("files_upload_v2", channel=target.channel, thread_ts=thread_ts,
+                             file_uploads=attachments, request_file_info=False)
+        allowed = {item["filename"] for item in attachments}
+        links = {}
+        for file in response.get("files", []):
+            url = file.get("url_private_download") or file.get("permalink")
+            filename = file.get("name")
+            if filename in allowed and isinstance(url, str) and re.fullmatch(
+                r"https://(?:[a-z0-9-]+\.)+slack(?:-gov)?\.com/(?:files-pri|files)/[A-Za-z0-9_.%/-]+", url
+            ):
+                links[filename] = url
+        return links
+
+    def update(self, target: Destination, message: dict, ts: str) -> None:
+        self._api("chat_update", channel=target.channel, ts=ts, as_user=True, **message)

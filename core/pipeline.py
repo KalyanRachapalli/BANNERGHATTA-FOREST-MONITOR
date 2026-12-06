@@ -8,6 +8,8 @@ from typing import Any
 
 from config import PipelineSettings
 from performance import StageRecorder, _active
+from slack_integration import notify as slack_notify
+from slack_integration.messages import LIVE as SLACK_LIVE
 
 from .ingest import load_inputs
 from .model import run_model_stage
@@ -91,8 +93,16 @@ def run_pipeline(settings: RunSettings, progress=None) -> RunArtifacts:
     output = Path(settings.output_directory).expanduser().resolve()
     output.mkdir(parents=True, exist_ok=True)
     try:
-        with recorder.stage("pipeline overhead"):
-            return _execute_pipeline(settings)
-    finally:
-        _active.reset(token)
-        recorder.write(output)
+        try:
+            with recorder.stage("pipeline overhead"):
+                result = _execute_pipeline(settings)
+        finally:
+            _active.reset(token)
+            recorder.write(output)
+    except (Exception, KeyboardInterrupt) as exc:
+        slack_notify.failed(output, SLACK_LIVE, recorder.failure_stage(exc),
+                            event="cancelled" if isinstance(exc, KeyboardInterrupt) else "failed",
+                            period=(settings.past_date, settings.current_date), synthetic=settings.mode == "synthetic")
+        raise
+    slack_notify.completed(output, SLACK_LIVE)
+    return result

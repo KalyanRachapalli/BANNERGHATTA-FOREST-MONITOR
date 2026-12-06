@@ -17,6 +17,8 @@ class StageRecorder:
         self.times = {}
         self.stack = []
         self.callback = callback
+        self._failure = None
+        self.start = perf_counter()
 
     @contextmanager
     def stage(self, name):
@@ -26,6 +28,10 @@ class StageRecorder:
         self.stack.append(entry)
         try:
             yield
+        except BaseException as exc:
+            if self._failure is None or self._failure[0] is not exc:
+                self._failure = (exc, name)
+            raise
         finally:
             elapsed = perf_counter() - entry[0]
             self.stack.pop()
@@ -33,6 +39,9 @@ class StageRecorder:
                 self.stack[-1][1] += elapsed
             self.times[name] = self.times.get(name, 0.0) + elapsed - entry[1]
             print(f"STAGE {name}: {elapsed:.3f}s (inclusive)", flush=True)
+
+    def failure_stage(self, exc):
+        return self._failure[1] if self._failure and self._failure[0] is exc else None
 
     def write(self, directory):
         total = sum(self.times.values())

@@ -70,7 +70,9 @@ class Outbox:
             db.execute("UPDATE jobs SET state='uncertain', error='expired lease' WHERE state='sending' AND due <= ?", (now,))
             row = db.execute(
                 """SELECT id, run_id, event, purpose, payload, attempts, receipt
-                FROM jobs WHERE state='pending' AND due <= ? ORDER BY due, rowid LIMIT 1""", (now,),
+                FROM jobs AS pending WHERE state='pending' AND due <= ?
+                AND NOT EXISTS (SELECT 1 FROM jobs AS active WHERE active.run_id=pending.run_id AND active.state='sending')
+                ORDER BY due, rowid LIMIT 1""", (now,),
             ).fetchone()
             if row is None:
                 return None
@@ -78,6 +80,12 @@ class Outbox:
             db.execute("UPDATE jobs SET state='sending', due=?, attempts=attempts+1 WHERE id=?", (now + LEASE_SECONDS, key))
             return Job(key, run_id, event, purpose, json.loads(payload), attempts + 1,
                        json.loads(receipt) if receipt else None)
+
+    def run_directory(self, run_id: str) -> Path | None:
+        with closing(self._connect()) as db:
+            row = db.execute("SELECT payload FROM jobs WHERE run_id=? ORDER BY created DESC LIMIT 1",
+                             (run_id,)).fetchone()
+        return Path(json.loads(row[0])["directory"]) if row else None
 
     def thread(self, run_id: str, channel: str) -> str | None:
         with closing(self._connect()) as db:
