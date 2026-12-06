@@ -1,0 +1,95 @@
+"""Optional outbound transports. No token or raw response is logged."""
+
+from __future__ import annotations
+
+import http.client
+import json
+import re
+from dataclasses import dataclass
+from urllib.parse import urlsplit
+
+from .config import Destination, Settings
+
+_SAFE_CODES = {
+    "invalid_auth", "token_revoked", "account_inactive", "not_in_channel", "channel_not_found",
+    "missing_scope", "is_archived", "invalid_blocks", "file_uploads_disabled", "restricted_action",
+}
+
+
+@dataclass
+class DeliveryError(Exception):
+    code: str
+    retry_after: float | None = None
+    uncertain: bool = False
+
+
+def retry_delay(header) -> float:
+    try:
+        return max(0, int(header))
+    except (TypeError, ValueError):
+        return 0
+
+
+class SlackClient:
+    def __init__(self, settings: Settings):
+        self.settings = settings
+        self._web = None
+
+    def _api(self, method, **kwargs):
+        try:
+            from slack_sdk.errors import (
+                SlackApiError,
+                SlackClientError,
+                SlackRequestError,
+            )
+            from slack_sdk.web import WebClient
+        except ImportError:
+            raise DeliveryError("optional Slack SDK unavailable") from None
+        if self._web is None:
+            self._web = WebClient(token=self.settings.bot_token, timeout=10, retry_handlers=[])
+        try:
+            return getattr(self._web, method)(**kwargs)
+        except SlackApiError as exc:
+            if exc.response.status_code == 429:
+                header = next((v for k, v in exc.response.headers.items() if k.lower() == "retry-after"), None)
+                if isinstance(header, (list, tuple)):
+                    header = next(iter(header), None)
+                raise DeliveryError("rate limited", retry_delay(header)) from None
+            code = exc.response.get("error")
+            if exc.response.status_code >= 500:
+                raise DeliveryError("Slack server unavailable", 0) from None
+            raise DeliveryError(code if isinstance(code, str) and code in _SAFE_CODES else "Slack rejected the request") from None
+        except (SlackRequestError, OSError):
+            raise DeliveryError("transport outcome unknown", uncertain=True) from None
+        except SlackClientError:
+            raise DeliveryError("Slack client could not finish the request", uncertain=True) from None
+
+    def post(self, target: Destination, message: dict, thread_ts: str | None) -> str | None:
+        if target.channel:
+            thread = {"thread_ts": thread_ts} if thread_ts else {}
+            reply = self._api("chat_postMessage", channel=target.channel, unfurl_links=False,
+                              unfurl_media=False, **thread, **message)
+            ts = reply.get("ts")
+            if not isinstance(ts, str) or not re.fullmatch(r"\d+\.\d+", ts):
+                raise DeliveryError("Slack response missing timestamp", uncertain=True)
+            return ts
+        parts = urlsplit(target.webhook)
+        connection = http.client.HTTPSConnection(parts.hostname, timeout=10)
+        try:
+            connection.request("POST", parts.path, body=json.dumps(message).encode(),
+                               headers={"Content-Type": "application/json"})
+            response = connection.getresponse()
+            if response.status == 429:
+                raise DeliveryError("rate limited", retry_delay(response.getheader("Retry-After")))
+            if response.status >= 500:
+                raise DeliveryError("Slack server unavailable", 0)
+            if response.status != 200:
+                raise DeliveryError("Slack rejected the webhook")
+        except (OSError, http.client.HTTPException):
+            raise DeliveryError("transport outcome unknown", uncertain=True) from None
+        finally:
+            connection.close()
+        return None
+
+    def upload(self, target: Destination, attachments: list[dict], thread_ts: str) -> None:
+        self._api("files_upload_v2", channel=target.channel, thread_ts=thread_ts, file_uploads=attachments)

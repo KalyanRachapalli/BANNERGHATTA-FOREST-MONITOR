@@ -1,0 +1,146 @@
+"""Configuration kept separate from pipeline settings and saved runs."""
+
+from __future__ import annotations
+
+import ipaddress
+import os
+import re
+import socket
+from dataclasses import dataclass, field
+from datetime import UTC, datetime, time, timedelta, tzinfo
+from pathlib import Path
+from urllib.parse import urlsplit
+from zoneinfo import ZoneInfo
+
+ROOT = Path(__file__).resolve().parents[1]
+PURPOSES = ("alerts", "patrol", "errors")
+
+
+def _dotenv(path: Path) -> dict[str, str]:
+    if not path.is_file():
+        return {}
+    values = {}
+    for line in path.read_text(encoding="utf-8-sig").splitlines():
+        name, equals, value = line.strip().partition("=")
+        if equals and re.fullmatch(r"SLACK_[A-Z0-9_]+", name):
+            values[name] = value.strip().strip('"').strip("'")
+    return values
+
+
+def dashboard_base(value: str) -> str:
+    """Accept an operator-configured HTTP(S) base and reject local-only hosts."""
+    try:
+        url = urlsplit(value)
+        host = (url.hostname or "").rstrip(".").casefold()
+        _ = url.port  # Reject malformed ports.
+        if (url.scheme not in {"http", "https"} or not host or url.username is not None
+                or url.password is not None or url.query or url.fragment or any(c.isspace() for c in value)
+                or "\\" in value or "%" in url.netloc
+                or host in {"localhost", "localhost.localdomain"} or host.endswith(".localhost")):
+            return ""
+        try:
+            address = ipaddress.ip_address(host)
+        except ValueError:
+            try:
+                address = ipaddress.ip_address(socket.inet_aton(host))
+            except OSError:
+                address = None
+        if isinstance(address, ipaddress.IPv6Address):
+            address = address.ipv4_mapped or address
+        if address is not None and (address.is_loopback or address.is_unspecified or address.is_link_local):
+            return ""
+        return value.rstrip("/")
+    except ValueError:
+        return ""
+
+
+def _webhook(value: str) -> str:
+    pattern = r"https://hooks\.slack(?:-gov)?\.com/services/[A-Za-z0-9_/-]+"
+    if value and not re.fullmatch(pattern, value):
+        raise ValueError("An incoming webhook has an invalid format.")
+    return value
+
+
+@dataclass(frozen=True)
+class Destination:
+    channel: str = ""
+    webhook: str = field(default="", repr=False)
+
+    @property
+    def enabled(self) -> bool:
+        return bool(self.channel or self.webhook)
+
+
+@dataclass(frozen=True)
+class Settings:
+    active: bool = False
+    bot_token: str = field(default="", repr=False)
+    destinations: dict[str, Destination] = field(default_factory=dict)
+    outbox: Path = ROOT / ".cache" / "slack" / "outbox.sqlite3"
+    dashboard_url: str = ""
+    timezone: tzinfo = UTC
+    quiet_hours: tuple[time, time] | None = None
+    dedupe_hours: int = 24
+    top_n: int = 10
+    privacy: str = "coarse"
+
+    def destination(self, purpose: str) -> Destination:
+        return self.destinations.get(purpose, Destination())
+
+    def delivery_time(self, instant: float) -> float:
+        if self.quiet_hours is None:
+            return instant
+        start, end = self.quiet_hours
+        local = datetime.fromtimestamp(instant, self.timezone)
+        current = local.time()
+        inside = start <= current < end if start < end else current >= start or current < end
+        if not inside:
+            return instant
+        day = local.date() + timedelta(days=int(start > end and current >= start))
+        # In an autumn clock change, end quiet hours at the second occurrence.
+        return datetime.combine(day, end, self.timezone).replace(fold=1).timestamp()
+
+
+def load_settings(*, preview: bool = False) -> Settings:
+    merged = {**_dotenv(ROOT / ".env"), **os.environ}
+
+    def get(key: str, default: str = "") -> str:
+        return merged.get(f"SLACK_{key}", default).strip()
+
+    if not preview and get("ENABLED") != "1":
+        return Settings()
+    bot = get("BOT_TOKEN")
+    destinations = {}
+    for purpose in PURPOSES:
+        channel = get(f"{purpose.upper()}_CHANNEL")
+        # Names and example placeholders cannot authorize a destination.
+        if channel and not re.fullmatch(r"[CG][A-Z0-9]{8,}", channel):
+            raise ValueError("Slack destinations must be conversation IDs.")
+        hook = _webhook(get(f"{purpose.upper()}_WEBHOOK_URL"))
+        destinations[purpose] = Destination(channel if bot else "", hook)
+    privacy = get("COORDINATE_PRIVACY", "coarse")
+    if privacy not in {"coarse", "none"}:
+        raise ValueError("Slack coordinate privacy must be coarse or none.")
+    top_n, dedupe_hours = int(get("TOP_N", "10")), int(get("DEDUPE_HOURS", "24"))
+    if not 1 <= top_n <= 50 or not 1 <= dedupe_hours <= 720:
+        raise ValueError("Slack TOP_N must be 1–50 and DEDUPE_HOURS must be 1–720.")
+    quiet = None
+    if hours := get("QUIET_HOURS"):
+        if not re.fullmatch(r"\d{2}:\d{2}-\d{2}:\d{2}", hours):
+            raise ValueError("Slack quiet hours must use HH:MM-HH:MM.")
+        start, end = map(time.fromisoformat, hours.split("-"))
+        if start == end:
+            raise ValueError("Slack quiet-hour start and end must differ.")
+        quiet = (start, end)
+    return Settings(
+        active=get("ENABLED") == "1" and any(dest.enabled for dest in destinations.values()),
+        bot_token=bot,
+        destinations=destinations,
+        outbox=Path(get("OUTBOX", str(Settings.outbox))).expanduser(),
+        dashboard_url=dashboard_base(get("DASHBOARD_BASE_URL")),
+        timezone=ZoneInfo(get("TIMEZONE", "Asia/Kolkata")),
+        quiet_hours=quiet,
+        dedupe_hours=dedupe_hours,
+        top_n=top_n,
+        privacy=privacy,
+    )
