@@ -20,6 +20,10 @@ CREATE TABLE IF NOT EXISTS threads (
     run_id TEXT NOT NULL, channel TEXT NOT NULL, ts TEXT NOT NULL,
     PRIMARY KEY (run_id, channel)
 );
+CREATE TABLE IF NOT EXISTS live_runs (
+    attempt TEXT PRIMARY KEY, payload TEXT NOT NULL, created REAL NOT NULL,
+    pid INTEGER, born REAL, terminal TEXT
+);
 CREATE INDEX IF NOT EXISTS pending_due ON jobs(state, due);
 """
 LEASE_SECONDS = 300
@@ -48,20 +52,25 @@ class Outbox:
         return sqlite3.connect(self.path, timeout=0.075)
 
     def enqueue(self, run_id, event, purpose, payload, *, now, due, dedupe_hours=24, force=False):
+        with closing(self._connect()) as db, db:
+            return self._insert(db, run_id, event, purpose, payload, now=now, due=due,
+                                dedupe_hours=dedupe_hours, force=force)
+
+    @staticmethod
+    def _insert(db, run_id, event, purpose, payload, *, now, due, dedupe_hours=24, force=False):
         scope = f"{run_id}:{event}:{purpose}".encode()
         key = hashlib.sha256(scope).hexdigest()
-        with closing(self._connect()) as db, db:
-            cursor = db.execute(
-                """INSERT INTO jobs(id, run_id, event, purpose, payload, created, due)
-                VALUES (?, ?, ?, ?, ?, ?, ?)
-                ON CONFLICT(id) DO UPDATE SET payload=excluded.payload, created=excluded.created,
-                due=excluded.due, state='pending', attempts=0, receipt=NULL, error=NULL
-                WHERE jobs.state NOT IN ('pending', 'sending')
-                AND (? OR (jobs.state != 'uncertain' AND jobs.created <= ?))""",
-                (key, run_id, event, purpose, json.dumps(payload), now, due,
-                 int(force), now - dedupe_hours * 3600),
-            )
-            return cursor.rowcount == 1
+        cursor = db.execute(
+            """INSERT INTO jobs(id, run_id, event, purpose, payload, created, due)
+            VALUES (?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(id) DO UPDATE SET payload=excluded.payload, created=excluded.created,
+            due=excluded.due, state='pending', attempts=0, receipt=NULL, error=NULL
+            WHERE jobs.state NOT IN ('pending', 'sending')
+            AND (? OR (jobs.state != 'uncertain' AND jobs.created <= ?))""",
+            (key, run_id, event, purpose, json.dumps(payload), now, due,
+             int(force), now - dedupe_hours * 3600),
+        )
+        return cursor.rowcount == 1
 
     def claim(self, now: float) -> Job | None:
         with closing(self._connect()) as db, db:

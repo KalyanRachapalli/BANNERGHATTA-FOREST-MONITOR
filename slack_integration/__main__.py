@@ -5,11 +5,12 @@ import argparse
 import logging
 import sqlite3
 from pathlib import Path
-from time import sleep
+from time import monotonic, sleep
 
 from .client import SlackClient
 from .config import load_settings
 from .delivery import dry_run, work_once
+from .live_runs import reconcile
 from .messages import ARCHIVE, FORECAST, LIVE, render
 from .notify import descriptor, enqueue, job_for
 from .outbox import Outbox
@@ -65,7 +66,11 @@ def main(argv=None) -> int:
             print("Slack is disabled.")
             return 0
         outbox, client = Outbox(settings.outbox), SlackClient(settings)
+        next_reconcile = 0.0
         while True:
+            if monotonic() >= next_reconcile:
+                reconcile(settings)
+                next_reconcile = monotonic() + 10
             try:
                 attempted = work_once(settings, outbox, lambda job: render(job, settings), client)
             except sqlite3.Error:

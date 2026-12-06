@@ -1,3 +1,4 @@
 # Optional dependency. The forecasting and dashboard environments do not require it.
 slack-bolt>=1.20,<2
 tzdata>=2024.1
+psutil>=5.9,<8

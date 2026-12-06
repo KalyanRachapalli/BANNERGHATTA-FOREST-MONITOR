@@ -4,9 +4,15 @@ from __future__ import annotations
 import hashlib
 import json
 import logging
+import os
 import shutil
+import subprocess
+import sys
+from dataclasses import asdict
 from datetime import date, timedelta
 from pathlib import Path
+from threading import Lock
+from time import monotonic
 from typing import Any
 
 import folium
@@ -50,6 +56,7 @@ from run_metadata import (
     update_validation_status,
 )
 from screening import load_screening_artifacts, run_screening, save_screening_artifacts
+from slack_integration.live_runs import LiveRun
 from synthetic_data import (
     ArtifactBundle,
     artifact_bundle,
@@ -163,6 +170,103 @@ def _required_run_artifacts(run_directory: Path) -> tuple[Path, ...]:
         metrics_path, probability_path,
         Path(run_directory) / "run_config.json", Path(run_directory) / "run_manifest.json",
     )
+
+
+def _run_settings(parameters: dict[str, Any], project: str, directory: Path) -> RunSettings:
+    official_esz = parameters.get("official_esz_path")
+    precomputed = parameters.get("precomputed_directory")
+    return RunSettings(
+        pipeline=PipelineSettings(gee_project_id=project, scale_meters=int(parameters["scale_meters"]),
+                                  official_esz_path=Path(official_esz) if official_esz else None),
+        output_directory=directory, mode=parameters.get("data_mode", "synthetic"),
+        past_date=parameters["past_date"], current_date=parameters["current_date"],
+        selected_current_date=parameters.get("selected_current_date"),
+        same_season=bool(parameters.get("same_season", False)),
+        dndvi=float(parameters["dndvi"]), dndbi=float(parameters["dndbi"]),
+        robust_mad=bool(parameters.get("robust_mad", False)),
+        medium_threshold=float(parameters["medium_threshold"]),
+        high_threshold=float(parameters["high_threshold"]), samples=int(parameters["samples"]),
+        transition_years=int(parameters.get("transition_years", 2)),
+        include_osm_roads=bool(parameters.get("include_osm_roads", True)),
+        precomputed_directory=Path(precomputed) if precomputed else None,
+    )
+
+
+@st.cache_resource
+def _live_jobs():
+    return Lock(), {}
+
+
+def _start_live_job(settings: RunSettings):
+    lock, jobs = _live_jobs()
+    directory = settings.output_directory.resolve()
+    with lock:
+        previous = jobs.get(directory)
+        if previous:
+            exit_code = previous[0].poll()
+            if exit_code is None or (exit_code == 0 and all(
+                path.is_file() for path in _required_run_artifacts(directory)
+            )):
+                return previous
+        directory.mkdir(parents=True, exist_ok=True)
+        for stale in ("run_timings.json", "worker_failure.json"):
+            (directory / stale).unlink(missing_ok=True)
+        payload = asdict(settings)
+        project = payload["pipeline"].pop("gee_project_id")
+        with atomic_path(directory / "worker_settings.json") as temporary:
+            temporary.write_text(json.dumps(payload, default=str), encoding="utf-8")
+        live_run = LiveRun.open(directory, period=(settings.past_date, settings.current_date))
+        command = [sys.executable, "-m", "core.live_worker", str(directory)]
+        if live_run:
+            command.append(live_run.attempt)
+        try:
+            with (directory / "worker.log").open("w", encoding="utf-8") as log:
+                process = subprocess.Popen(
+                    command, cwd=Path(__file__).resolve().parent,
+                    env={**os.environ, "GEE_PROJECT_ID": project, "PYTHONUNBUFFERED": "1"},
+                    stdout=log, stderr=subprocess.STDOUT,
+                    creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+                )
+        except OSError:
+            if live_run:
+                live_run.finish("failed", "worker_setup")
+            raise
+        if live_run:
+            live_run.attach(process.pid)
+        jobs[directory] = (process, monotonic(), live_run)
+        return jobs[directory]
+
+
+@st.fragment(run_every=2)
+def _show_live_job(directory: Path, process, started: float, live_run=None) -> None:
+    elapsed = monotonic() - started
+    code = process.poll()
+    if code is not None:
+        if live_run:
+            live_run.finish("unexpected")
+        st.session_state["finished_live_job"] = (directory, code, elapsed)
+        st.session_state.pop("pending_live_job", None)
+        st.rerun()
+        return
+    try:
+        timing = json.loads((directory / "run_timings.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        timing = {}
+    stage = timing.get("current_stage") or "Starting live analysis"
+    st.status(f"{stage} · {elapsed:.0f}s elapsed", state="running")
+    operations = timing.get("active_operations") or []
+    if operations:
+        st.caption("Downloading " + ", ".join(operations))
+    if st.button("Cancel live analysis"):
+        _cancel_live_job(process, live_run, stage)
+        st.caption("Stopping live analysis…")
+
+
+def _cancel_live_job(process, live_run, stage) -> None:
+    if process.poll() is None:
+        if live_run:
+            live_run.finish("cancelled", stage)
+        process.terminate()
 
 
 def _run_or_load(parameters: dict[str, Any], gee_project_id: str, *, allow_live: bool = False, progress=None) -> tuple[ArtifactBundle, Path, dict[str, Any], list[dict[str, Any]], Any]:
@@ -560,6 +664,39 @@ def main() -> None:
         st.info(f"Viewing saved live results: {parameters['past_date']} to {parameters['current_date']}; sidebar settings apply when Run analysis is selected.")
     state_key = "active_run"
     state_hash = _parameter_hash(parameters)
+    directory = (CACHE_DIR / "runs" / state_hash).resolve()
+    finished_job = st.session_state.pop("finished_live_job", None)
+    if finished_job:
+        finished_directory, code, elapsed = finished_job
+        if code == 0 and all(path.is_file() for path in _required_run_artifacts(finished_directory)):
+            st.session_state["last_live_duration"] = (finished_directory, elapsed)
+            run_requested = run_requested or finished_directory == directory
+        else:
+            try:
+                failure = json.loads((finished_directory / "worker_failure.json").read_text(encoding="utf-8"))
+                message = failure["message"]
+            except (OSError, ValueError, KeyError):
+                message = f"Live analysis stopped (worker exit {code}). See worker.log for details."
+            st.error(f"{message} Elapsed time: {elapsed:.0f}s.")
+    pending_job = st.session_state.get("pending_live_job")
+    if pending_job:
+        _show_live_job(*pending_job)
+        render_forecast_tabs()
+        return
+    if run_requested and parameters["data_mode"] == "live" and not parameters.get("saved_run_directory"):
+        missing = [path for path in _required_run_artifacts(directory) if not path.is_file()]
+        legacy_arrays_only = len(missing) == 1 and missing[0].name == "screening_arrays.npz"
+        if missing and not legacy_arrays_only and allow_live:
+            try:
+                process, started, live_run = _start_live_job(_run_settings(parameters, gee_project_id, directory))
+            except OSError as exc:
+                st.error(f"Could not start the live analysis: {exc}")
+                render_forecast_tabs()
+                return
+            st.session_state["pending_live_job"] = (directory, process, started, live_run)
+            _show_live_job(directory, process, started, live_run)
+            render_forecast_tabs()
+            return
     active_run = st.session_state.get(state_key)
     if active_run is not None and active_run[0] == state_hash and not run_requested:
         active_run_directory = Path(active_run[2]).parent.parent

@@ -112,7 +112,7 @@ def test_failure_cards_use_allowlisted_stage_and_local_reference(forecast, tmp_p
     assert "Stage  Analysis" in text
     assert "Local log reference" in text and job.run_id in text
     assert PRIVATE_PATH not in text
-    assert event in text
+    assert ("timed out" if event == "stalled" else event) in text
     assert "Verify on the ground" in text
 
 
@@ -192,7 +192,9 @@ def test_forecast_cli_queues_stage_failure_and_cancellation(tmp_path, monkeypatc
 def test_worker_watchdog_enqueues_stall_with_last_stage(tmp_path, monkeypatch):
     settings = _config(tmp_path)
     monkeypatch.setattr(notify, "load_settings", lambda: settings)
-    monkeypatch.setattr(notify, "time", lambda: 100)
+    monkeypatch.setattr("slack_integration.live_runs.load_settings", lambda: settings)
+    monkeypatch.setattr("slack_integration.live_runs.time", lambda: 100)
+    monkeypatch.setattr("slack_integration.live_runs._identity", lambda _pid: 10.0)
     monkeypatch.setattr(live_worker.faulthandler, "dump_traceback_later", Mock())
     monkeypatch.setattr(live_worker.faulthandler, "dump_traceback", Mock())
     output = tmp_path / "live"

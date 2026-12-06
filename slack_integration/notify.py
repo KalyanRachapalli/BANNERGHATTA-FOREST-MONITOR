@@ -4,6 +4,7 @@ from __future__ import annotations
 import hashlib
 import logging
 import sqlite3
+from contextvars import ContextVar
 from pathlib import Path
 from time import time
 
@@ -12,7 +13,9 @@ from .messages import ARCHIVE, FORECAST, LIVE, STAGES, years
 from .outbox import Job, Outbox
 
 LOG = logging.getLogger(__name__)
-_DESTINATIONS = {"finished": "alerts", "patrol": "patrol", "failed": "errors", "stalled": "errors", "cancelled": "errors"}
+LIVE_TERMINAL = ContextVar("slack_live_terminal", default=None)
+_DESTINATIONS = {"finished": "alerts", "patrol": "patrol", "failed": "errors", "stalled": "errors", "cancelled": "errors",
+                 "stopped": "errors", "unexpected": "errors"}
 
 
 def descriptor(directory: Path, artifact: str, *, seconds=None) -> dict:
@@ -41,6 +44,9 @@ def enqueue(settings: Settings, jobs: list[Job], *, force=False) -> int:
 
 def _queue(events, directory, artifact, *, seconds=None, stage=None, period=(), synthetic=False):
     try:
+        if artifact == LIVE and (terminal := LIVE_TERMINAL.get()) is not None:
+            terminal(events[0], stage, seconds=seconds)
+            return
         settings = load_settings()
         if not settings.active:
             return

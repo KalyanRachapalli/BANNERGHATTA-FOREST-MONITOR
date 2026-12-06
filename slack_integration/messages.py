@@ -17,7 +17,8 @@ ARCHIVE = "period_summary.json"
 LIVE = "run_manifest.json"
 PATROL = "forecast_patrol_zones.geojson"
 EVALUATION = "model/forecast_evaluation.json"
-EVENTS = {"failed": "Run failed", "cancelled": "Run cancelled", "stalled": "Run stalled"}
+EVENTS = {"failed": "Run failed", "cancelled": "Run cancelled", "stalled": "Run timed out",
+          "stopped": "Run stopped", "unexpected": "Run ended unexpectedly"}
 
 STAGES = {
     "worker_setup": "Worker setup",
@@ -305,6 +306,8 @@ def render(job: Job, settings: Settings) -> Delivery:
         guidance = {
             "failed": "The stage stopped with an error. See the local run log for details.",
             "cancelled": "The run was stopped before publication. See the local run log for details.",
+            "stopped": "The dashboard stopped the process before publication.",
+            "unexpected": "The live worker exited without recording an outcome. See the local worker log.",
             "stalled": "The job exceeded its runtime limit. See the local worker log and timing report.",
         }
         if not re.fullmatch(r"[0-9a-f]{20}", job.run_id):
