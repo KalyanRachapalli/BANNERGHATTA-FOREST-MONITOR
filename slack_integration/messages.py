@@ -286,34 +286,47 @@ def _patrol(root: Path, source, period, settings: Settings) -> Delivery:
     coarse = settings.privacy == "coarse"
     if exact and not settings.allow_exact:
         raise ValueError("Exact Slack coordinates require explicit authorization.")
+    entries = [([(rank, selected[rank])], None) for rank in sorted(selected)]
     if coarse:
         from pyproj import Transformer
 
         forward = Transformer.from_crs(4326, 32643, always_xy=True)
         inverse = Transformer.from_crs(32643, 4326, always_xy=True)
+        cells = {}
+        for group, _ in entries:
+            location = _location(group[0][1])
+            if location is not None and (point := _coarse(location, forward, inverse)) is not None:
+                cells.setdefault(point, []).extend(group)
+        # Entries arrived in priority order, so insertion order is best priority per cell.
+        entries = [(group, point) for point, group in cells.items()]
+
     rows, waypoints = [], []
-    fmt = "{:>8}" + ("  {:>9}  {:>10}  {:>12}  {}" if coarse or exact else "")
+    geographical = coarse or exact
+    fmt = "{:>8}" + ("  {:>9}  {:>10}  {:>12}  {}" if geographical else "")
     fields = ("Area (ha)", "Score", "Road band", "Exact coordinates" if exact else "1 km grid centre")
-    header = fmt.format("Priority", *(fields if coarse or exact else ()))
-    for rank in sorted(selected)[:settings.top_n]:
-        props = selected[rank]
+    header = fmt.format("Priority", *(fields if geographical else ()))
+    for group, point in entries[:settings.top_n]:
+        rank, props = group[0]
         fields = ()
-        if coarse or exact:
-            location = _location(props)
-            point = None
-            if location is not None:
-                point = tuple(map(str, location)) if exact else _coarse(location, forward, inverse)
+        if geographical:
+            if exact and (location := _location(props)) is not None:
+                point = tuple(map(str, location))
             if point:
                 waypoints.append(point)
             probability = _number(props.get("mean_probability"), high=1)
             percentile = _number(props.get("mean_rank"), high=100)
-            area = _number(props.get("area_ha"))
+            areas = [_number(zone.get("area_ha")) for _, zone in group]
+            combined = f"{sum(areas):.1f}" if None not in areas else "-"
             score = f"{probability:.0%}" if probability is not None else f"P{percentile:.1f}" if percentile is not None else "-"
-            fields = (f"{area:.1f}" if area is not None else "-", score,
-                      _road_band(props.get("nearest_road_distance_m")), ", ".join(point) if point else "-")
-        rows.append(fmt.format(rank, *fields))
+            fields = (combined, score, _road_band(props.get("nearest_road_distance_m")), ", ".join(point) if point else "-")
+        count = f"  {len(group)} zones in this cell" if len(group) > 1 else ""
+        rows.append(fmt.format(rank, *fields) + count)
     sections = [_section("```\n" + "\n".join([header, *rows[i:i + 15]]) + "\n```", "mrkdwn")
                 for i in range(0, len(rows), 15)] or [_section("No High Risk zones were recorded.")]
+    if coarse and entries:
+        sections.append(_section("Each row shows a distinct grid cell. Areas are combined. Scores and road bands use the best-priority zone."))
+    elif coarse and selected:
+        sections = [_section("No High Risk zones have a usable location.")]
     if exact:
         sections.insert(0, _section("Privacy warning. Exact locations are included in this Slack card and its exports."))
     elif waypoints:

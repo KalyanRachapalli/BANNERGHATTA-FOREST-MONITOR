@@ -102,6 +102,28 @@ def test_coarse_digest_only_shares_grid_centres(forecast, tmp_path):
         assert private not in text
 
 
+def test_coarse_top_n_merges_all_zones_in_a_cell(forecast, tmp_path):
+    zones = json.loads((forecast / PATROL).read_bytes())
+    best, second = [feature["properties"] for feature in zones["features"][:2][::-1]]
+    later = {**best, "priority": 3, "area_ha": 2.14}
+    forward = Transformer.from_crs(4326, 32643, always_xy=True)
+    inverse = Transformer.from_crs(32643, 4326, always_xy=True)
+    x, y = forward.transform(EXACT[1], EXACT[0])
+    lon, lat = inverse.transform(x + 1000, y)
+    next_cell = {**best, "priority": 4, "longitude": lon, "latitude": lat}
+    _json(forecast / PATROL, {"features": [{"properties": props} for props in (next_cell, second, later, best)]})
+    packet = render(_job(forecast, "patrol"), _config(tmp_path, top_n=2))
+    table = next(block["text"]["text"] for block in packet.message["blocks"]
+                 if block.get("text", {}).get("type") == "mrkdwn")
+    rows = table.splitlines()[2:-1]
+    assert len(rows) == 2
+    assert rows[0].split()[:3] == ["1", "4.4", "31%"]
+    assert rows[0].endswith("3 zones in this cell")
+    assert rows[1].split()[0] == "4"
+    for item, tag in zip(packet.attachments, ("wpt", "Placemark"), strict=True):
+        assert len(ET.fromstring(item["content"]).findall(f".//{{*}}{tag}")) == 2
+
+
 def test_patrol_rank_only_excludes_coordinates_and_metrics(forecast):
     packet = render(_job(forecast, "patrol"), Settings(privacy="rank_only", dashboard_url="http://127.0.0.1:8766"))
     assert packet.attachments == []
