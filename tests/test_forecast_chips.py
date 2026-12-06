@@ -2,8 +2,15 @@ from pathlib import Path
 
 import numpy as np
 
-from forecast_chips import (AnnualChipDataset, ChipRow, assert_chip_dates, chip_purge_distance,
-                            chip_years, normalization_stats, purge_spatial_folds)
+from forecast_chips import (
+    AnnualChipDataset,
+    ChipRow,
+    assert_chip_dates,
+    chip_purge_distance,
+    chip_years,
+    normalization_stats,
+    purge_spatial_folds,
+)
 from forecast_data import generate_demo
 
 

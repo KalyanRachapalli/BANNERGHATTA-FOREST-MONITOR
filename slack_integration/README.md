@@ -42,3 +42,5 @@ Failed, cancelled, and timed-out jobs include the stage when recorded and an opa
 - Coarse bot digests default to the 10 distinct cells with the best High Risk zone priorities. A cell combines the areas of its zones and shows the best-priority zone's score and road band. Exact and rank-only modes list individual zones. The worker attaches small GPX/KML files containing the coarse points. Where Slack returns private file URLs, it adds download buttons to the digest.
 - Leave `SLACK_DASHBOARD_BASE_URL` blank until recipients have a reachable dashboard address. The worker rejects loopback URLs. The dashboard is currently local unless you configure access separately.
 - Quiet hours are off by default. To defer delivery overnight, set `SLACK_QUIET_HOURS=22:00-07:00` and `SLACK_TIMEZONE=Asia/Kolkata`. A restart preserves queued work.
+
+See the [private-channel go-live checklist](../docs/SLACK_GO_LIVE.md) before enabling real delivery.

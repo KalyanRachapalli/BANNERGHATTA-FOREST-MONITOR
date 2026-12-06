@@ -199,7 +199,7 @@ def build_model(name: str, *, channels: int = 26, temporal_steps: int = 5,
 
 
 def masked_bce_loss(logits, target, mask, *, pos_weight=None):
-    torch, nn = require_torch()
+    _, nn = require_torch()
     raw = nn.functional.binary_cross_entropy_with_logits(logits, target.to(logits.dtype),
                                                         reduction="none", pos_weight=pos_weight)
     weights = mask.to(raw.dtype)

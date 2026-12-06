@@ -14,8 +14,8 @@ import numpy as np
 import rasterio
 from scipy.ndimage import distance_transform_edt
 
-from forecast_data import BUILT, NODATA, annual_path
 from feature_policy import assert_features_precede_t0
+from forecast_data import BUILT, NODATA, annual_path
 
 MAX_HISTORY = 4
 SEED = 42

@@ -3,7 +3,13 @@ import importlib.util
 import numpy as np
 import pytest
 
-from deep_models import augment_chip, build_model, masked_bce_loss, tiled_inference, train_model
+from deep_models import (
+    augment_chip,
+    build_model,
+    masked_bce_loss,
+    tiled_inference,
+    train_model,
+)
 from forecast_embeddings import fit_embedding_pca
 
 

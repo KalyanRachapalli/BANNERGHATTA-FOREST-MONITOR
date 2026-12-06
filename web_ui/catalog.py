@@ -81,7 +81,7 @@ ARCHIVE_BANDS = {"ndvi_past": 1, "ndvi_present": 2, "dndvi": 3, "dndbi": 4}
 ARCHIVE_VECTORS = {"park": "aoi_boundaries.geojson", "built": "forest_to_built.geojson"}
 ARCHIVE_SUMMARY = "period_summary.json"
 ANNUAL = re.compile(r"annual-(\d{4})")
-PRIVATE = re.compile(r"(token|secret|password|credential|api_key|project_id|directory|paths?|reviewer_name)", re.I)
+PRIVATE = re.compile(r"(token|secret|password|credential|api_key|project_id|directory|paths?|reviewer_name)", re.IGNORECASE)
 ABSOLUTE = re.compile(r"^(?:[A-Za-z]:[/\\]|\\\\|/|file:)")
 PRIVATE_TEXT = re.compile(r'(?i)(?:\b[A-Z]:[/\\]|\\\\|(?:^|\s)/(?:home|Users|tmp|workspace)/|https?://\S*[?&](?:key|token)=)')
 
@@ -255,14 +255,15 @@ class Catalog:
     roots: tuple[Path, ...]
 
     def discover(self):
-        return self._discover(int(monotonic() // 5))
+        return self._discover(self.roots, int(monotonic() // 5))
 
+    @staticmethod
     @lru_cache(maxsize=8)
-    def _discover(self, refresh_window):
+    def _discover(roots, refresh_window):
         runs: dict[str, Run] = {}
         times = {}
         issues = 0
-        for root in self.roots:
+        for root in roots:
             if not root.is_dir():
                 continue
             for base, dirs, files in os.walk(root, followlinks=False):
