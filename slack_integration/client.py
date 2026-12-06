@@ -70,6 +70,12 @@ class SlackClient:
         except SlackClientError:
             raise DeliveryError("Slack client could not finish the request", uncertain=True) from None
 
+    def auth_test(self):
+        return self._api("auth_test")
+
+    def channel_info(self, channel: str):
+        return self._api("conversations_info", channel=channel)
+
     def post(self, target: Destination, message: dict, thread_ts: str | None) -> str | None:
         if target.channel:
             thread = {"thread_ts": thread_ts} if thread_ts else {}

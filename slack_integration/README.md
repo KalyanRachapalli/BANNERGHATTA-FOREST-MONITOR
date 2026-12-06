@@ -2,7 +2,7 @@
 
 Slack is optional and starts disabled. The analysis publishes local results and queues configured notifications for a separate worker to deliver.
 
-1. In Slack, create an app from [manifest.yaml](manifest.yaml), then install it to the workspace. `chat:write` posts cards and replies. `files:write` attaches patrol exports. Socket Mode is declared for future inbound features. Outbound delivery uses the Web API and requires no app-level token or public endpoint.
+1. In Slack, create an app from [manifest.yaml](manifest.yaml), then install it to the workspace. `chat:write` posts cards and replies. `files:write` attaches patrol exports. `channels:read` and `groups:read` let the doctor verify membership in public and private channels. Socket Mode is declared for future inbound features. Outbound delivery uses the Web API and requires no app-level token or public endpoint.
 2. Invite the app to each destination and copy the channel ID from its details. Use the IDs for the alerts, patrol, and errors channels in your local `.env`. For a one-way destination, you can configure its Slack incoming webhook instead. Webhooks support cards only.
 3. From the project root, install the optional SDK and copy the example.
 

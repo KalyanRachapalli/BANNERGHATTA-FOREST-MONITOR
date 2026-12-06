@@ -16,6 +16,10 @@ ROOT = Path(__file__).resolve().parents[1]
 PURPOSES = ("alerts", "patrol", "errors")
 
 
+class ConfigurationError(ValueError):
+    """A configuration error with a fixed, credential-free explanation."""
+
+
 def _dotenv(path: Path) -> dict[str, str]:
     if not path.is_file():
         return {}
@@ -57,7 +61,7 @@ def dashboard_base(value: str) -> str:
 def _webhook(value: str) -> str:
     pattern = r"https://hooks\.slack(?:-gov)?\.com/services/[A-Za-z0-9_/-]+"
     if value and not re.fullmatch(pattern, value):
-        raise ValueError("An incoming webhook has an invalid format.")
+        raise ConfigurationError("Set a valid Slack incoming webhook URL or leave the webhook setting empty.")
     return value
 
 
@@ -128,7 +132,7 @@ def load_settings(*, preview: bool = False) -> Settings:
         channel = get(f"{purpose.upper()}_CHANNEL")
         # Names and example placeholders cannot authorize a destination.
         if channel and not re.fullmatch(r"[CG][A-Z0-9]{8,}", channel):
-            raise ValueError("Slack destinations must be conversation IDs.")
+            raise ConfigurationError(f"Set SLACK_{purpose.upper()}_CHANNEL to a conversation ID copied from Slack.")
         hook = _webhook(get(f"{purpose.upper()}_WEBHOOK_URL"))
         if channel and not usable_bot:
             auth_issue = "Slack bot token is invalid or missing. Set SLACK_BOT_TOKEN in the local configuration."
@@ -137,27 +141,37 @@ def load_settings(*, preview: bool = False) -> Settings:
     privacy = "rank_only" if privacy == "none" else privacy
     allow_exact = get("ALLOW_EXACT") == "1"
     if privacy not in {"coarse", "rank_only", "exact"}:
-        raise ValueError("Slack coordinate privacy must be coarse, rank_only, or exact.")
+        raise ConfigurationError("Set SLACK_COORDINATE_PRIVACY to coarse, rank_only, or exact.")
     if privacy == "exact" and not allow_exact:
-        raise ValueError("Exact Slack coordinates require SLACK_ALLOW_EXACT=1.")
-    top_n, dedupe_hours = int(get("TOP_N", "10")), int(get("DEDUPE_HOURS", "24"))
+        raise ConfigurationError("Exact Slack coordinates require SLACK_ALLOW_EXACT=1.")
+    try:
+        top_n, dedupe_hours = int(get("TOP_N", "10")), int(get("DEDUPE_HOURS", "24"))
+    except ValueError:
+        raise ConfigurationError("Set SLACK_TOP_N and SLACK_DEDUPE_HOURS to whole numbers.") from None
     if not 1 <= top_n <= 50 or not 1 <= dedupe_hours <= 720:
-        raise ValueError("Slack TOP_N must be 1–50 and DEDUPE_HOURS must be 1–720.")
+        raise ConfigurationError("Set SLACK_TOP_N to 1–50 and SLACK_DEDUPE_HOURS to 1–720.")
     quiet = None
     if hours := get("QUIET_HOURS"):
         if not re.fullmatch(r"\d{2}:\d{2}-\d{2}:\d{2}", hours):
-            raise ValueError("Slack quiet hours must use HH:MM-HH:MM.")
-        start, end = map(time.fromisoformat, hours.split("-"))
+            raise ConfigurationError("Set SLACK_QUIET_HOURS to HH:MM-HH:MM, or leave it empty.")
+        try:
+            start, end = map(time.fromisoformat, hours.split("-"))
+        except ValueError:
+            raise ConfigurationError("Set SLACK_QUIET_HOURS to valid 24-hour times.") from None
         if start == end:
-            raise ValueError("Slack quiet-hour start and end must differ.")
+            raise ConfigurationError("Choose different start and end times for SLACK_QUIET_HOURS.")
         quiet = (start, end)
+    try:
+        timezone = ZoneInfo(get("TIMEZONE", "Asia/Kolkata"))
+    except (ValueError, KeyError):
+        raise ConfigurationError("Set SLACK_TIMEZONE to an installed IANA zone such as Asia/Kolkata.") from None
     return Settings(
         active=get("ENABLED") == "1" and any(dest.enabled for dest in destinations.values()),
         bot_token=bot,
         destinations=destinations,
         outbox=Path(get("OUTBOX", str(Settings.outbox))).expanduser(),
         dashboard_url=dashboard_base(get("DASHBOARD_BASE_URL")),
-        timezone=ZoneInfo(get("TIMEZONE", "Asia/Kolkata")),
+        timezone=timezone,
         quiet_hours=quiet,
         dedupe_hours=dedupe_hours,
         top_n=top_n,
