@@ -1,5 +1,5 @@
 {
-  "text": "Forecast completed · 2026–2029. Forecast scenario. Verify on the ground.",
+  "text": "Forecast completed · 2026–2029. Forecast scenario estimate. Verify on the ground.",
   "blocks": [
     {
       "type": "header",
@@ -19,7 +19,7 @@
       "type": "section",
       "text": {
         "type": "plain_text",
-        "text": "Independent holdout metrics are unavailable.\nAt least one reflectance band has under 80% valid coverage."
+        "text": "Independent holdout metrics are unavailable. Model validation is unavailable.\nAt least one reflectance band has low valid coverage."
       }
     },
     {
@@ -27,7 +27,7 @@
       "elements": [
         {
           "type": "plain_text",
-          "text": "Forecast scenario. Verify on the ground."
+          "text": "Forecast scenario estimate. Verify on the ground."
         }
       ]
     },

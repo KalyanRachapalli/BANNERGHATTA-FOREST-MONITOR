@@ -124,7 +124,7 @@ def _card(title, sections, context, button=None) -> dict:
 
 def _context(workflow: str, source: dict) -> str:
     prefix = "Synthetic demonstration. " if source.get("provenance") == "SYNTHETIC" else ""
-    label = "Forecast scenario" if workflow == "forecast" else "Historical screening"
+    label = "Forecast scenario estimate" if workflow == "forecast" else "Historical screening"
     return f"{prefix}{label}. Verify on the ground."
 
 
@@ -162,24 +162,28 @@ def _stats(source, fields):
     return lines
 
 
-def _forecast_warnings(root: Path, source: dict) -> list[str]:
+_UNVALIDATED = "Independent holdout metrics are unavailable. Model validation is unavailable."
+
+
+def _has_holdout(root: Path, source: dict) -> bool:
     hashes = _object(source.get("artifacts"))
     report = _object(_optional(root, EVALUATION, expected=hashes.get(EVALUATION) or
                                hashes.get(EVALUATION.replace("/", "\\"))))
-    warnings = []
     cohorts = report.get("cohorts")
-    usable_metrics = isinstance(cohorts, list) and any(
-        _number(_object(model).get("pr_auc"), high=1) is not None
-        for cohort in cohorts for model in _object(_object(cohort).get("models")).values()
-    )
-    if not usable_metrics or any(report.get(key) != source.get(key)
-                                 for key in ("schema", "cache_key", "provenance")):
-        warnings.append("Independent holdout metrics are unavailable.")
+    return (all(report.get(key) == source.get(key) for key in ("schema", "cache_key", "provenance"))
+            and isinstance(cohorts, list) and any(
+                _number(_object(model).get("pr_auc"), high=1) is not None
+                for cohort in cohorts for model in _object(_object(cohort).get("models")).values()
+            ))
+
+
+def _forecast_warnings(root: Path, source: dict) -> list[str]:
+    warnings = [] if _has_holdout(root, source) else [_UNVALIDATED]
     coverage = [_number(_object(band).get("valid_fraction"), high=1)
                 for year in _object(source.get("annual_health")).values()
                 for band in _object(_object(year).get("reflectance")).values()]
     if any(value is not None and value < 0.8 for value in coverage):
-        warnings.append("At least one reflectance band has under 80% valid coverage.")
+        warnings.append("At least one reflectance band has low valid coverage.")
     if not coverage or all(value is None for value in coverage):
         warnings.append("Reflectance coverage was not recorded.")
     source_info = _object(source.get("input_sources"))
@@ -331,6 +335,8 @@ def _patrol(root: Path, source, period, settings: Settings) -> Delivery:
         sections.insert(0, _section("Privacy warning. Exact locations are included in this Slack card and its exports."))
     elif waypoints:
         sections.append(_section("Coordinates and GPX/KML use 1 km grid centres. Scores are saved scenario estimates."))
+    if not _has_holdout(root, source):
+        sections.append(_section(_UNVALIDATED))
     return Delivery(_card(_title("High Risk patrol digest", period), sections, _context("forecast", source),
                           _link(settings, period, "forecast", "patrol", "Open map")), _exports(waypoints, exact=exact))
 
@@ -351,10 +357,18 @@ def render(job: Job, settings: Settings) -> Delivery:
         }
         if not re.fullmatch(r"[0-9a-f]{20}", job.run_id):
             raise ValueError("Invalid run ID.")
-        title = _title(EVENTS[job.event], years(payload.get("period")))
-        return Delivery(_card(title, [_section(f"Workflow  {workflow.title()}\nStage  {stage}\n"
-                                                 f"{guidance[job.event]}\nLocal log reference  {job.run_id}")],
-                              _context(workflow, payload)))
+        root = Path(payload["directory"]).resolve()
+        period = years(payload.get("period"))
+        source = _object(_optional(root, FORECAST if workflow == "forecast" else payload.get("artifact", LIVE)))
+        if not period:
+            period = years(source.get("inference") if workflow == "forecast"
+                           else [source.get("start_year"), source.get("end_year")])
+        title = _title(EVENTS[job.event], period)
+        reference = "Local log reference unavailable in preview." if payload.get("preview") else f"Local log reference  {job.run_id}"
+        sections = [_section(f"Workflow  {workflow.title()}\nStage  {stage}\n{guidance[job.event]}\n{reference}")]
+        if workflow == "forecast" and not _has_holdout(root, source):
+            sections.append(_section(_UNVALIDATED))
+        return Delivery(_card(title, sections, _context(workflow, source or payload)))
     root = Path(payload["directory"]).resolve()
     artifact = payload["artifact"]
     if artifact not in (FORECAST, ARCHIVE, LIVE):

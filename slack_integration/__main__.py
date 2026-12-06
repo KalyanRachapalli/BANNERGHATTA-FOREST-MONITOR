@@ -11,7 +11,7 @@ from .client import SlackClient
 from .config import load_settings
 from .delivery import dry_run, work_once
 from .live_runs import reconcile
-from .messages import ARCHIVE, FORECAST, LIVE, render
+from .messages import ARCHIVE, EVENTS, FORECAST, LIVE, STAGES, render
 from .notify import descriptor, enqueue, job_for
 from .outbox import Outbox
 
@@ -25,6 +25,8 @@ def main(argv=None) -> int:
     manual.add_argument("directory", type=Path)
     manual.add_argument("--dry-run", action="store_true", help="Print the card and files without side effects.")
     manual.add_argument("--patrol-only", action="store_true")
+    manual.add_argument("--event", choices=("finished", "patrol", *EVENTS), help="Preview one card type with --dry-run.")
+    manual.add_argument("--stage", choices=sorted(STAGES), help="Set the stage in a terminal-card preview.")
     manual.add_argument("--force", action="store_true", help="Requeue a prior delivery outside normal deduplication.")
     locate = commands.add_parser("locate", help="Find a run directory from the Slack log reference. Local use only.")
     locate.add_argument("run_id")
@@ -47,10 +49,19 @@ def main(argv=None) -> int:
             artifact = next((name for name in (FORECAST, ARCHIVE, LIVE) if (args.directory / name).is_file()), None)
             if artifact is None:
                 parser.error("Choose a completed forecast or historical run directory.")
-            if args.patrol_only and artifact != FORECAST:
+            if (args.event or args.stage) and not args.dry_run:
+                parser.error("Event and stage overrides are for --dry-run only.")
+            if args.patrol_only and args.event:
+                parser.error("Choose either --patrol-only or --event.")
+            if (args.patrol_only or args.event == "patrol") and artifact != FORECAST:
                 parser.error("Patrol digests require a completed forecast.")
             events = ("patrol",) if args.patrol_only else ("finished", "patrol") if artifact == FORECAST else ("finished",)
-            jobs = [job_for(event, descriptor(args.directory, artifact)) for event in events]
+            if args.event:
+                events = (args.event,)
+            payload = descriptor(args.directory, artifact)
+            if args.dry_run:
+                payload.update(preview=True, stage=args.stage)
+            jobs = [job_for(event, payload) for event in events]
             if args.dry_run:
                 for job in jobs:
                     delivery = render(job, settings)
