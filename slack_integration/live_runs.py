@@ -15,6 +15,7 @@ from .config import Settings, load_settings
 from .messages import LIVE, STAGES, years
 from .notify import descriptor
 from .outbox import Outbox
+from .secrets import protected
 
 LOG = logging.getLogger(__name__)
 START_GRACE = 120
@@ -50,7 +51,7 @@ class LiveRun:
             queue = Outbox(settings.outbox)
             with closing(queue._connect()) as db, db:
                 db.execute("INSERT OR IGNORE INTO live_runs(attempt, payload, created) VALUES (?, ?, ?)",
-                           (run.attempt, json.dumps(payload), time()))
+                           (run.attempt, protected(json.dumps(payload)), time()))
             return run
         except (OSError, ValueError, sqlite3.Error, KeyError, RuntimeError):
             LOG.warning("Slack live run could not be tracked")

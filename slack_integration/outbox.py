@@ -9,6 +9,8 @@ from contextlib import closing
 from dataclasses import dataclass
 from pathlib import Path
 
+from .secrets import protected
+
 _SCHEMA = """
 CREATE TABLE IF NOT EXISTS jobs (
     id TEXT PRIMARY KEY, run_id TEXT NOT NULL, event TEXT NOT NULL,
@@ -67,7 +69,7 @@ class Outbox:
             due=excluded.due, state='pending', attempts=0, receipt=NULL, error=NULL
             WHERE jobs.state NOT IN ('pending', 'sending')
             AND (? OR (jobs.state != 'uncertain' AND jobs.created <= ?))""",
-            (key, run_id, event, purpose, json.dumps(payload), now, due,
+            (key, run_id, event, purpose, protected(json.dumps(payload)), now, due,
              int(force), now - dedupe_hours * 3600),
         )
         return cursor.rowcount == 1
@@ -104,7 +106,7 @@ class Outbox:
     def checkpoint(self, job: Job, receipt: dict, channel: str) -> None:
         with closing(self._connect()) as db, db:
             result = db.execute("UPDATE jobs SET receipt=? WHERE id=? AND state='sending' AND attempts=?",
-                                (json.dumps(receipt), job.id, job.attempts))
+                                (protected(json.dumps(receipt)), job.id, job.attempts))
             if result.rowcount and channel and receipt.get("thread_ts"):
                 db.execute("INSERT OR IGNORE INTO threads VALUES (?, ?, ?)",
                            (job.run_id, channel, receipt["thread_ts"]))
@@ -112,4 +114,4 @@ class Outbox:
     def finish(self, job: Job, state: str, *, due: float = 0, error: str | None = None) -> None:
         with closing(self._connect()) as db, db:
             db.execute("UPDATE jobs SET state=?, due=?, error=? WHERE id=? AND state='sending' AND attempts=?",
-                       (state, due, error, job.id, job.attempts))
+                       (state, due, protected(error) if error else error, job.id, job.attempts))

@@ -4,14 +4,20 @@ from __future__ import annotations
 
 import http.client
 import json
+import logging
 import re
 from dataclasses import dataclass
 from urllib.parse import urlsplit
 
 from .config import Destination, Settings
 
+# Avoid SDK request diagnostics that can contain private metadata.
+_SDK_LOGGER = logging.getLogger("bannerghatta.slack.transport")
+_SDK_LOGGER.propagate = False
+_SDK_LOGGER.addHandler(logging.NullHandler())
+
 _SAFE_CODES = {
-    "invalid_auth", "token_revoked", "account_inactive", "not_in_channel", "channel_not_found",
+    "invalid_auth", "not_authed", "token_revoked", "account_inactive", "not_in_channel", "channel_not_found",
     "missing_scope", "is_archived", "invalid_blocks", "file_uploads_disabled", "restricted_action",
 }
 
@@ -46,7 +52,7 @@ class SlackClient:
         except ImportError:
             raise DeliveryError("optional Slack SDK unavailable") from None
         if self._web is None:
-            self._web = WebClient(token=self.settings.bot_token, timeout=10, retry_handlers=[])
+            self._web = WebClient(token=self.settings.bot_token, timeout=10, retry_handlers=[], logger=_SDK_LOGGER)
         try:
             return getattr(self._web, method)(**kwargs)
         except SlackApiError as exc:

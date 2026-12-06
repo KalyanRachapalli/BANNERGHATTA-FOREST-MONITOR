@@ -84,6 +84,7 @@ class Settings:
     top_n: int = 10
     privacy: str = "coarse"
     allow_exact: bool = False
+    auth_issue: str = ""
 
     def destination(self, purpose: str) -> Destination:
         return self.destinations.get(purpose, Destination())
@@ -107,6 +108,10 @@ def environment() -> dict[str, str]:
     return {name: value.strip() for name, value in values.items() if name.startswith("SLACK_")}
 
 
+def valid_bot_token(value: str) -> bool:
+    return re.fullmatch(r"(?:xoxe\.)?xoxb-[A-Za-z0-9-]{8,}", value) is not None
+
+
 def load_settings(*, preview: bool = False) -> Settings:
     merged = environment()
 
@@ -116,6 +121,8 @@ def load_settings(*, preview: bool = False) -> Settings:
     if not preview and get("ENABLED") != "1":
         return Settings()
     bot = get("BOT_TOKEN")
+    usable_bot = valid_bot_token(bot)
+    auth_issue = ""
     destinations = {}
     for purpose in PURPOSES:
         channel = get(f"{purpose.upper()}_CHANNEL")
@@ -123,7 +130,9 @@ def load_settings(*, preview: bool = False) -> Settings:
         if channel and not re.fullmatch(r"[CG][A-Z0-9]{8,}", channel):
             raise ValueError("Slack destinations must be conversation IDs.")
         hook = _webhook(get(f"{purpose.upper()}_WEBHOOK_URL"))
-        destinations[purpose] = Destination(channel if bot else "", hook)
+        if channel and not usable_bot:
+            auth_issue = "Slack bot token is invalid or missing. Set SLACK_BOT_TOKEN in the local configuration."
+        destinations[purpose] = Destination(channel if usable_bot else "", hook)
     privacy = get("COORDINATE_PRIVACY", "coarse")
     privacy = "rank_only" if privacy == "none" else privacy
     allow_exact = get("ALLOW_EXACT") == "1"
@@ -154,6 +163,7 @@ def load_settings(*, preview: bool = False) -> Settings:
         top_n=top_n,
         privacy=privacy,
         allow_exact=allow_exact,
+        auth_issue=auth_issue,
     )
 
 
@@ -161,6 +171,7 @@ def health_status() -> str:
     try:
         if environment().get("SLACK_ENABLED") != "1":
             return "disabled"
-        return "enabled" if load_settings().active else "error"
+        settings = load_settings()
+        return "enabled" if settings.active and not settings.auth_issue else "error"
     except (OSError, ValueError, KeyError):
         return "error"

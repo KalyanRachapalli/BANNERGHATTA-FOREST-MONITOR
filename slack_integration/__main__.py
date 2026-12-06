@@ -73,6 +73,8 @@ def main(argv=None) -> int:
                 parser.error("Slack is disabled. Configure a destination or use --dry-run.")
             print(f"Queued {enqueue(settings, jobs, force=args.force)} Slack notification(s).")
             return 0
+        if settings.auth_issue:
+            LOG.warning("%s", settings.auth_issue)
         if not settings.active:
             print("Slack is disabled.")
             return 0

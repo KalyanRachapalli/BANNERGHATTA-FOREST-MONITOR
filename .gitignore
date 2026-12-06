@@ -12,3 +12,13 @@ __pycache__/
 .env
 .env.*
 !.env.example
+
+# Local notification state and logs
+*.sqlite
+*.sqlite-*
+*.sqlite3
+*.sqlite3-*
+*.db
+*.db-*
+*.log
+*.log.*

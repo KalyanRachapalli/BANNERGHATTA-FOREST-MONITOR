@@ -47,7 +47,7 @@ def test_viewer_reports_health_and_redacts_evaluation(tmp_path, monkeypatch):
             monkeypatch.setenv("SLACK_ALERTS_CHANNEL", "invalid")
             assert json.loads(get("/api/health"))["slack"] == "error"
             monkeypatch.setenv("SLACK_ALERTS_CHANNEL", "C000000001")
-            monkeypatch.setenv("SLACK_BOT_TOKEN", "fixture")
+            monkeypatch.setenv("SLACK_BOT_TOKEN", "xox" + "b-" + "fake-fixture")
             assert json.loads(get("/api/health"))["slack"] == "enabled"
 
             response = get(f"/api/runs/{run.id}/reports?name=evaluation")
