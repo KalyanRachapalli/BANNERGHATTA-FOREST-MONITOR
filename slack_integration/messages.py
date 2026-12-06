@@ -224,32 +224,49 @@ def _complete(root: Path, payload: dict, source: dict, workflow: str, period, se
                           _link(settings, period, workflow, workflow, "Open in dashboard")))
 
 
-def _coarse(point: dict, forward, inverse) -> tuple[str, str] | None:
+def _location(point: dict) -> tuple[float, float] | None:
     lat = _number(point.get("latitude"), low=-80, high=84)
     lon = _number(point.get("longitude"), low=72, high=78)
-    if lat is None or lon is None:
-        return None
+    return (lat, lon) if lat is not None and lon is not None else None
+
+
+def _coarse(location, forward, inverse) -> tuple[str, str] | None:
+    lat, lon = location
     x, y = forward.transform(lon, lat)
     if not (math.isfinite(x) and math.isfinite(y)):
         return None
     lon, lat = inverse.transform(math.floor(x / 1000) * 1000 + 500,
                                  math.floor(y / 1000) * 1000 + 500)
-    return f"{lat:.5f}", f"{lon:.5f}"
+    # Restrict the stored point to the grid centre to sub-metre serialization precision.
+    return f"{lat:.6f}", f"{lon:.6f}"
 
 
-def _exports(waypoints) -> list[dict]:
+def _road_band(value) -> str:
+    metres = _number(value)
+    if metres is None:
+        return "Unavailable"
+    if metres < 100:
+        return "Under 100 m"
+    if metres <= 500:
+        return "100–500 m"
+    return "Over 500 m"
+
+
+def _exports(waypoints, *, exact=False) -> list[dict]:
     if not waypoints:
         return []
     gpx = ET.Element("gpx", version="1.1", creator="Bannerghatta Forest Monitor", xmlns="http://www.topografix.com/GPX/1/1")
     kml = ET.Element("kml", xmlns="http://www.opengis.net/kml/2.2")
     document = ET.SubElement(kml, "Document")
-    for rank, (lat, lon) in waypoints:
-        label = f"Priority {rank} (1 km grid centre)"
+    for lat, lon in waypoints:
+        label = "Exact patrol point" if exact else "Patrol grid centre"
         ET.SubElement(ET.SubElement(gpx, "wpt", lat=lat, lon=lon), "name").text = label
         placemark = ET.SubElement(document, "Placemark")
         ET.SubElement(placemark, "name").text = label
         ET.SubElement(ET.SubElement(placemark, "Point"), "coordinates").text = f"{lon},{lat},0"
-    return [{"filename": f"patrol-1km.{extension}", "title": f"Coarse patrol points ({extension.upper()})",
+    stem = "patrol-exact" if exact else "patrol-1km"
+    title = "Exact patrol points" if exact else "Coarse patrol points"
+    return [{"filename": f"{stem}.{extension}", "title": f"{title} ({extension.upper()})",
              "content": ET.tostring(root, encoding="unicode", xml_declaration=True)}
             for extension, root in (("gpx", gpx), ("kml", kml))]
 
@@ -265,35 +282,44 @@ def _patrol(root: Path, source, period, settings: Settings) -> Delivery:
         rank = props.get("priority")
         if props.get("tier") == "High Risk" and type(rank) is int and 0 < rank <= 1_000_000_000:
             selected.setdefault(rank, props)
+    exact = settings.privacy == "exact"
     coarse = settings.privacy == "coarse"
+    if exact and not settings.allow_exact:
+        raise ValueError("Exact Slack coordinates require explicit authorization.")
     if coarse:
         from pyproj import Transformer
 
         forward = Transformer.from_crs(4326, 32643, always_xy=True)
         inverse = Transformer.from_crs(32643, 4326, always_xy=True)
     rows, waypoints = [], []
-    fmt = "{:>4}  {:>9}" + ("  {:>10}  {:>8}  {}" if coarse else "")
-    header = fmt.format("Rank", "Area (ha)", *(("Score", "Road (m)", "1 km grid centre") if coarse else ()))
+    fmt = "{:>8}" + ("  {:>9}  {:>10}  {:>12}  {}" if coarse or exact else "")
+    fields = ("Area (ha)", "Score", "Road band", "Exact coordinates" if exact else "1 km grid centre")
+    header = fmt.format("Priority", *(fields if coarse or exact else ()))
     for rank in sorted(selected)[:settings.top_n]:
         props = selected[rank]
-        area = _number(props.get("area_ha"))
-        fields = []
-        if coarse:
-            point = _coarse(props, forward, inverse)
+        fields = ()
+        if coarse or exact:
+            location = _location(props)
+            point = None
+            if location is not None:
+                point = tuple(map(str, location)) if exact else _coarse(location, forward, inverse)
             if point:
-                waypoints.append((rank, point))
+                waypoints.append(point)
             probability = _number(props.get("mean_probability"), high=1)
             percentile = _number(props.get("mean_rank"), high=100)
-            road = _number(props.get("nearest_road_distance_m"))
-            score = f"{probability:.1%}" if probability is not None else f"P{percentile:.1f}" if percentile is not None else "-"
-            fields = [score, f"{road:.0f}" if road is not None else "-", ", ".join(point) if point else "-"]
-        rows.append(fmt.format(rank, f"{area:.2f}" if area is not None else "-", *fields))
+            area = _number(props.get("area_ha"))
+            score = f"{probability:.0%}" if probability is not None else f"P{percentile:.1f}" if percentile is not None else "-"
+            fields = (f"{area:.1f}" if area is not None else "-", score,
+                      _road_band(props.get("nearest_road_distance_m")), ", ".join(point) if point else "-")
+        rows.append(fmt.format(rank, *fields))
     sections = [_section("```\n" + "\n".join([header, *rows[i:i + 15]]) + "\n```", "mrkdwn")
                 for i in range(0, len(rows), 15)] or [_section("No High Risk zones were recorded.")]
-    if waypoints:
+    if exact:
+        sections.insert(0, _section("Privacy warning. Exact locations are included in this Slack card and its exports."))
+    elif waypoints:
         sections.append(_section("Coordinates and GPX/KML use 1 km grid centres. Scores are saved scenario estimates."))
     return Delivery(_card(_title("High Risk patrol digest", period), sections, _context("forecast", source),
-                          _link(settings, period, "forecast", "patrol", "Open map")), _exports(waypoints))
+                          _link(settings, period, "forecast", "patrol", "Open map")), _exports(waypoints, exact=exact))
 
 
 def render(job: Job, settings: Settings) -> Delivery:

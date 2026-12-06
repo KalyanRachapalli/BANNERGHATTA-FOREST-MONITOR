@@ -45,8 +45,8 @@ def forecast(tmp_path):
         "annual_health": {"2026": {"reflectance": {"red": {"valid_fraction": 0.65}}}},
         "input_hashes": {PRIVATE_PATH: "private-hash"},
     })
-    props = {"tier": "High Risk", "mean_probability": 0.31415, "nearest_road_distance_m": 321.0,
-             "area_ha": 1.1, "latitude": EXACT[0], "longitude": EXACT[1], "description": PRIVATE_PATH}
+    props = {"tier": "High Risk", "mean_probability": 0.31415, "nearest_road_distance_m": 8.57,
+             "area_ha": 1.143, "latitude": EXACT[0], "longitude": EXACT[1], "description": PRIVATE_PATH, "zone_id": "tile_4821_1415"}
     feature = {"type": "Feature", "geometry": {"type": "Point", "coordinates": EXACT[::-1]}}
     _json(root / PATROL, {"features": [
         {**feature, "properties": {**props, "priority": 2}},
@@ -82,7 +82,10 @@ def test_coarse_digest_only_shares_grid_centres(forecast, tmp_path):
     text = json.dumps({"card": packet.message, "files": packet.attachments})
     assert PRIVATE_PATH not in text
     assert all(str(value) not in text for value in EXACT)
-    gpx, kml = (ET.fromstring(item["content"]) for item in packet.attachments)
+    files = [tmp_path / item["filename"] for item in packet.attachments]
+    for path, item in zip(files, packet.attachments, strict=True):
+        path.write_text(item["content"], encoding="utf-8")
+    gpx, kml = (ET.parse(path).getroot() for path in files)
     (point,) = gpx.findall("{*}wpt")
     lon, lat = float(point.attrib["lon"]), float(point.attrib["lat"])
     (coordinates,) = kml.findall(".//{*}coordinates")
@@ -93,16 +96,36 @@ def test_coarse_digest_only_shares_grid_centres(forecast, tmp_path):
     x, y = transform.transform(lon, lat)
     assert abs(x - (int(raw_x // 1000) * 1000 + 500)) < 1
     assert abs(y - (int(raw_y // 1000) * 1000 + 500)) < 1
-    assert "Priority 2" not in text
-    assert "31.4%" in text and "321" in text
+    assert "Patrol grid centre" in text
+    assert "31%" in text and "Under 100 m" in text
+    for private in ("8.57", "1.143", "31.415", "tile_4821_1415"):
+        assert private not in text
 
 
-def test_patrol_none_excludes_coordinates_scores_and_files(forecast):
-    packet = render(_job(forecast, "patrol"), Settings(privacy="none", dashboard_url="http://127.0.0.1:8766"))
+def test_patrol_rank_only_excludes_coordinates_and_metrics(forecast):
+    packet = render(_job(forecast, "patrol"), Settings(privacy="rank_only", dashboard_url="http://127.0.0.1:8766"))
     assert packet.attachments == []
     text = json.dumps(packet.message)
-    assert "Area (ha)" in text
-    assert all(value not in text for value in ("31.4%", "Road (m)", "grid centre", "127.0.0.1"))
+    assert "Priority" in text
+    assert all(value not in text for value in ("Area (ha)", "31%", "Road band", "grid centre", "127.0.0.1", str(EXACT[0])))
+
+
+def test_exact_requires_explicit_opt_in(forecast, monkeypatch):
+    from slack_integration.config import load_settings
+
+    monkeypatch.setenv("SLACK_COORDINATE_PRIVACY", "exact")
+    monkeypatch.setenv("SLACK_ALLOW_EXACT", "0")
+    with pytest.raises(ValueError, match="ALLOW_EXACT"):
+        load_settings(preview=True)
+    job = _job(forecast, "patrol")
+    with pytest.raises(ValueError, match="explicit authorization"):
+        render(job, Settings(privacy="exact"))
+    monkeypatch.setenv("SLACK_ALLOW_EXACT", "1")
+    packet = render(job, load_settings(preview=True))
+    text = json.dumps({"card": packet.message, "files": packet.attachments})
+    assert "Privacy warning" in text and str(EXACT[0]) in text
+    assert "8.57" not in text
+    assert {item["filename"] for item in packet.attachments} == {"patrol-exact.gpx", "patrol-exact.kml"}
 
 
 @pytest.mark.parametrize("event", ["failed", "cancelled", "stalled"])

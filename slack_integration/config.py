@@ -83,6 +83,7 @@ class Settings:
     dedupe_hours: int = 24
     top_n: int = 10
     privacy: str = "coarse"
+    allow_exact: bool = False
 
     def destination(self, purpose: str) -> Destination:
         return self.destinations.get(purpose, Destination())
@@ -119,8 +120,12 @@ def load_settings(*, preview: bool = False) -> Settings:
         hook = _webhook(get(f"{purpose.upper()}_WEBHOOK_URL"))
         destinations[purpose] = Destination(channel if bot else "", hook)
     privacy = get("COORDINATE_PRIVACY", "coarse")
-    if privacy not in {"coarse", "none"}:
-        raise ValueError("Slack coordinate privacy must be coarse or none.")
+    privacy = "rank_only" if privacy == "none" else privacy
+    allow_exact = get("ALLOW_EXACT") == "1"
+    if privacy not in {"coarse", "rank_only", "exact"}:
+        raise ValueError("Slack coordinate privacy must be coarse, rank_only, or exact.")
+    if privacy == "exact" and not allow_exact:
+        raise ValueError("Exact Slack coordinates require SLACK_ALLOW_EXACT=1.")
     top_n, dedupe_hours = int(get("TOP_N", "10")), int(get("DEDUPE_HOURS", "24"))
     if not 1 <= top_n <= 50 or not 1 <= dedupe_hours <= 720:
         raise ValueError("Slack TOP_N must be 1–50 and DEDUPE_HOURS must be 1–720.")
@@ -143,4 +148,5 @@ def load_settings(*, preview: bool = False) -> Settings:
         dedupe_hours=dedupe_hours,
         top_n=top_n,
         privacy=privacy,
+        allow_exact=allow_exact,
     )

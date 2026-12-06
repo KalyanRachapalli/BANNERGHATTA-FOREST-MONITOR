@@ -52,8 +52,9 @@ def _send(settings: Settings, outbox: Outbox, job: Job, render, client) -> None:
         if receipt["file_links"] and receipt.get("message_ts"):
             blocks = list(delivery.message["blocks"])
             buttons = [{"type": "button", "text": {"type": "plain_text", "text": f"Download {extension.upper()}"},
-                        "url": receipt["file_links"][f"patrol-1km.{extension}"], "action_id": f"download_{extension}"}
-                       for extension in ("gpx", "kml") if f"patrol-1km.{extension}" in receipt["file_links"]]
+                        "url": url, "action_id": f"download_{extension}"}
+                       for filename, url in receipt["file_links"].items()
+                       if (extension := filename.rsplit(".", 1)[-1]) in ("gpx", "kml")]
             if buttons:
                 blocks.append({"type": "actions", "elements": buttons})
                 client.update(target, {**delivery.message, "blocks": blocks}, receipt["message_ts"])

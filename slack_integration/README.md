@@ -38,7 +38,7 @@ Failed, cancelled, and timed-out jobs include the stage when recorded and an opa
 
 ## Privacy and timing
 
-- The default `coarse` setting places patrol points at the centres of 1 km grid cells in the study area's UTM projection. Message text and GPX/KML use those same points. These are coarse field-review references. Set `SLACK_COORDINATE_PRIVACY=none` for rank and area only.
+- The default `coarse` setting places patrol points at the centres of 1 km grid cells in the study area's UTM projection. Message text and GPX/KML use those same points. These are coarse field-review references. Set `SLACK_COORDINATE_PRIVACY=rank_only` for priorities only. Exact coordinates require both `SLACK_COORDINATE_PRIVACY=exact` and `SLACK_ALLOW_EXACT=1`. Road distances remain banded in geographic digests.
 - Bot patrol digests default to the 10 highest-priority zones in the High Risk tier. The worker attaches small GPX/KML files containing the coarse points. Where Slack returns private file URLs, it adds download buttons to the digest.
 - Leave `SLACK_DASHBOARD_BASE_URL` blank until recipients have a reachable dashboard address. The worker rejects loopback URLs. The dashboard is currently local unless you configure access separately.
 - Quiet hours are off by default. To defer delivery overnight, set `SLACK_QUIET_HOURS=22:00-07:00` and `SLACK_TIMEZONE=Asia/Kolkata`. A restart preserves queued work.
