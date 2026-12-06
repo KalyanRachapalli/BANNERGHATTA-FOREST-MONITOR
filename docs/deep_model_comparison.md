@@ -38,3 +38,18 @@ The model builders and data utilities are not connected to `forecast_pipeline.py
 5. Only after a model wins beyond fold noise, enable the explicit CLI/app option for TEST evaluation and 2026→2029 inference. Keep the default RF metrics and rasters unchanged.
 
 Synthetic metrics measure execution on generated data only; they do not establish real-world accuracy. Forecast and historical labels are satellite-derived proxies, which limits achievable agreement with actual encroachment.
+
+## Optional PyTorch test
+
+`test_tiny_cpu_training_is_seeded_and_masked_loss_ignores_unlabelled_pixels` in
+`tests/test_deep_models.py` runs only when Python can import the optional PyTorch
+package. The project environment for the Slack hardening checks has no PyTorch,
+so the expected result is one skip. The adjacent missing-dependency test verifies
+that the model entry points explain how to install the optional stack.
+
+To exercise the training test deliberately in an environment with PyTorch, install
+the dependencies in `requirements-deep.txt` and run:
+
+```powershell
+.\.venv\Scripts\python.exe -m pytest -q -rs tests/test_deep_models.py
+```
