@@ -29,7 +29,9 @@ CREATE TABLE IF NOT EXISTS live_runs (
 CREATE INDEX IF NOT EXISTS pending_due ON jobs(state, due);
 """
 LEASE_SECONDS = 300
-MAX_ATTEMPTS = 4
+# Waits between attempts: quick at first, then hourly, for about a day in total.
+RETRY_DELAYS = (30, 60, 300, 900, 1800) + (3600,) * 23
+MAX_ATTEMPTS = len(RETRY_DELAYS) + 1
 
 
 @dataclass(frozen=True)

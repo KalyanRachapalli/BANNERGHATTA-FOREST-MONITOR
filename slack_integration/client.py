@@ -2,10 +2,12 @@
 
 from __future__ import annotations
 
+import errno
 import http.client
 import json
 import logging
 import re
+import socket
 from dataclasses import dataclass
 from urllib.parse import urlsplit
 
@@ -34,6 +36,17 @@ def retry_delay(header) -> float:
         return max(0, int(header))
     except (TypeError, ValueError):
         return 0
+
+
+_UNREACHABLE = {getattr(errno, name) for name in ("ENETUNREACH", "EHOSTUNREACH", "WSAENETUNREACH", "WSAEHOSTUNREACH")
+                if hasattr(errno, name)}
+
+
+def never_sent(exc: BaseException) -> bool:
+    """True only when the connection failed before any request could leave."""
+    reason = getattr(exc, "reason", exc)  # urllib wraps socket errors in URLError.
+    return (isinstance(reason, (socket.gaierror, ConnectionRefusedError))
+            or getattr(reason, "errno", None) in _UNREACHABLE)
 
 
 class SlackClient:
@@ -65,7 +78,9 @@ class SlackClient:
             if exc.response.status_code >= 500:
                 raise DeliveryError("Slack server unavailable", 0) from None
             raise DeliveryError(code if isinstance(code, str) and code in _SAFE_CODES else "Slack rejected the request") from None
-        except (SlackRequestError, OSError):
+        except (SlackRequestError, OSError) as exc:
+            if never_sent(exc):
+                raise DeliveryError("Slack unreachable", 0) from None
             raise DeliveryError("transport outcome unknown", uncertain=True) from None
         except SlackClientError:
             raise DeliveryError("Slack client could not finish the request", uncertain=True) from None
@@ -88,6 +103,11 @@ class SlackClient:
         parts = urlsplit(target.webhook)
         connection = http.client.HTTPSConnection(parts.hostname, timeout=10)
         try:
+            try:
+                connection.connect()
+            except (OSError, http.client.HTTPException):
+                # Nothing has been sent yet, so trying again cannot duplicate a message.
+                raise DeliveryError("Slack unreachable", 0) from None
             connection.request("POST", parts.path, body=json.dumps(message).encode(),
                                headers={"Content-Type": "application/json"})
             response = connection.getresponse()

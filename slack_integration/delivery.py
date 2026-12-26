@@ -10,7 +10,7 @@ from dataclasses import dataclass, field
 
 from .client import DeliveryError
 from .config import Settings
-from .outbox import MAX_ATTEMPTS, Job, Outbox
+from .outbox import MAX_ATTEMPTS, RETRY_DELAYS, Job, Outbox
 
 LOG = logging.getLogger(__name__)
 
@@ -73,7 +73,10 @@ def work_once(settings: Settings, outbox: Outbox, render, client, *, clock=time.
         _send(settings, outbox, job, render, client)
     except DeliveryError as exc:
         if exc.retry_after is not None and job.attempts < MAX_ATTEMPTS and not exc.uncertain:
-            due = clock() + max(exc.retry_after, 2 ** (job.attempts - 1))
+            # Follow Slack's delay when it gives one; otherwise wait longer each time.
+            wait = (max(exc.retry_after, min(2 ** (job.attempts - 1), 3600)) if exc.retry_after
+                    else RETRY_DELAYS[job.attempts - 1])
+            due = clock() + wait
             outbox.finish(job, "pending", due=due, error=exc.code)
         else:
             outbox.finish(job, "uncertain" if exc.uncertain else "failed", error=exc.code)
