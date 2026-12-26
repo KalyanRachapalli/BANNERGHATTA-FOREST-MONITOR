@@ -1,6 +1,7 @@
 """Regenerate and audit every Slack message and attachment without delivery."""
 from __future__ import annotations
 
+import base64
 import json
 import re
 import xml.etree.ElementTree as ET
@@ -23,7 +24,6 @@ CASES = {
     "stopped": ("forecast", "stopped", "tile export"),
     "patrol_coarse": ("synthetic_patrol", "patrol", None),
     "patrol_rank_only": ("synthetic_patrol", "patrol", None),
-    "patrol_exact": ("synthetic_patrol", "patrol", None),
     "no_dashboard": ("forecast", "finished", None),
 }
 PRIVATE = re.compile(
@@ -54,8 +54,7 @@ def _check_patrol(projection, mode, packet, text):
     allowed |= {f"{zone['area_ha']:.1f}" for zone in props}
     allowed |= {f"{zone['mean_probability']:.0%}".removesuffix("%") for zone in props}
     points = {(str(zone["latitude"]), str(zone["longitude"])) for zone in props}
-    if mode != "exact":
-        assert not any(value in text for point in points for value in point)
+    assert not any(value in text for point in points for value in point)
     if mode == "rank_only":
         assert not packet["attachments"] and "Road band" not in text and "Area (ha)" not in text
         return allowed
@@ -71,8 +70,6 @@ def _check_patrol(projection, mode, packet, text):
             lon, lat = inverse.transform(x * 1000 + 500, y * 1000 + 500)
             points.add((f"{lat:.6f}", f"{lon:.6f}"))
             allowed.update({str(len(zones)), f"{sum(zone['area_ha'] for zone in zones):.1f}"})
-    else:
-        assert "Privacy warning" in text
     gpx, kml = (ET.fromstring(item["content"]) for item in packet["attachments"])
     gpx_points = {(point.get("lat"), point.get("lon")) for point in gpx.findall("{*}wpt")}
     kml_points = {(coords[1], coords[0]) for point in kml.findall(".//{*}coordinates")
@@ -111,13 +108,16 @@ def test_audit_every_dry_run_snapshot(monkeypatch, capsys):
     for name, (source_name, event, stage) in CASES.items():
         mode = name.removeprefix("patrol_") if event == "patrol" else "coarse"
         monkeypatch.setenv("SLACK_COORDINATE_PRIVACY", mode)
-        monkeypatch.setenv("SLACK_ALLOW_EXACT", str(int(mode == "exact")))
         url = "http://127.0.0.1:8766" if name == "no_dashboard" else "https://forest.example/dashboard"
         monkeypatch.setenv("SLACK_DASHBOARD_BASE_URL", url)
         projection = FIXTURES / "source" / source_name
         args = ["notify", str(projection), "--dry-run", "--event", event]
         assert main(args + (["--stage", stage] if stage else [])) == 0
         packet = json.loads(capsys.readouterr().out)
+        if mode == "coarse" and event == "patrol":
+            pdf = packet["attachments"].pop()
+            assert pdf["filename"] == "patrol-brief-1km.pdf"
+            assert pdf["encoding"] == "base64" and base64.b64decode(pdf["content"]).startswith(b"%PDF-")
         assert packet == _json(FIXTURES / f"{name}.json"), name
         all_text = "\n".join(_strings(packet))
         assert PRIVATE.search(all_text) is None, name

@@ -28,6 +28,7 @@ from synthetic_data import artifact_bundle
 SCHEMA = "bannerghatta-forecast-1"
 EXPORT_RECIPE = "forecast-annual-v1"  # Bump when compositing, masks or sources change.
 YEARS = range(2016, 2027)
+PAIR_YEARS = (2021, 2026)
 BANDS = ("red", "nir", "swir1", "swir2", "blue", "elevation_m", "slope_deg", "aspect_deg",
          "toa_fallback", "land_cover", "prior_year_rain_anomaly")
 BUILT_PROB_BAND = "built_probability"
@@ -58,7 +59,8 @@ def write_json(path: Path, payload) -> None:
         completed(path.parent, path.name, seconds=seconds)
 
 
-def _export_year(ee, region, year, climatology, *, include_built_probability=False, include_band_toa=False):
+def _export_year(ee, region, year, climatology, *, include_built_probability=False, include_band_toa=False, local_layers=False):
+    reflectance = [*REFLECTANCE, "B3"] if local_layers else REFLECTANCE
     start, end = f"{year}-01-01", f"{year}-05-01"
     dw = ee.ImageCollection("GOOGLE/DYNAMICWORLD/V1").filterBounds(region).filterDate(start, end)
     cover = dw.select(COVER).mean()
@@ -68,11 +70,11 @@ def _export_year(ee, region, year, climatology, *, include_built_probability=Fal
     def clear_sr(image):
         scl = image.select("SCL")
         clear = scl.remap([2, 4, 5, 6], [1, 1, 1, 1], 0)
-        return image.updateMask(clear).select(REFLECTANCE).multiply(0.0001)
+        return image.updateMask(clear).select(reflectance).multiply(0.0001)
 
     sr = ee.ImageCollection("COPERNICUS/S2_SR_HARMONIZED").filterBounds(region).filterDate(start, end)
     sr_count = sr.size().getInfo()
-    empty = ee.Image.constant([0] * len(REFLECTANCE)).rename(REFLECTANCE).toFloat().selfMask()
+    empty = ee.Image.constant([0] * len(reflectance)).rename(reflectance).toFloat().selfMask()
     composite = sr.map(clear_sr).median() if sr_count else empty
     sr_valid = composite.select("B8").mask().unmask(0, False)
     fallback = sr_valid.multiply(0)
@@ -85,22 +87,41 @@ def _export_year(ee, region, year, climatology, *, include_built_probability=Fal
         toa = toa.filter(ee.Filter.inList("system:index", dw.aggregate_array("system:index"))).linkCollection(dw, ["label"])
         toa_count = toa.size().getInfo()
         if toa_count:
-            toa_image = toa.map(lambda im: im.updateMask(im.select("label").mask()).select(REFLECTANCE).multiply(0.0001)).median()
+            def clear_toa(im):
+                valid = im.select("label").mask()
+                if local_layers:
+                    valid = valid.And(im.select("QA60").bitwiseAnd((1 << 10) | (1 << 11)).eq(0))
+                return im.updateMask(valid).select(reflectance).multiply(0.0001)
+            toa_image = toa.map(clear_toa).median()
             fallback = sr_valid.Not().And(toa_image.select("B8").mask().unmask(0, False))
             if include_band_toa:
                 band_fallback = sr_masks.Not().And(toa_image.mask().unmask(0, False))
             composite = composite.unmask(toa_image, False)
     fallback = fallback.updateMask(composite.select("B8").mask()).rename("toa_fallback")
     terrain = ee.Terrain.products(ee.Image("NASA/NASADEM_HGT/001").select("elevation"))
-    rain = ee.ImageCollection("UCSB-CHG/CHIRPS/DAILY").filterDate(f"{year - 1}-01-01", f"{year}-01-01").sum()
+    chirps = ee.ImageCollection("UCSB-CHG/CHIRPS/DAILY").select("precipitation")
+    rain = chirps.filterDate(f"{year - 1}-01-01", f"{year}-01-01").sum()
+    if local_layers:
+        # Reduce daily rainfall on its own grid before Earth Engine samples it
+        # into the 10 m archive tiles. Otherwise the request can pull the
+        # temporal reducers to the 10 m grid as well.
+        native = ee.Image(chirps.first()).projection()
+        rain = rain.reproject(native)
+        climatology = climatology.reproject(native)
     anomaly = rain.subtract(climatology).divide(climatology).rename("prior_year_rain_anomaly")
-    result = (composite.rename(list(BANDS[:5]))
+    model_composite = composite.select(REFLECTANCE) if local_layers else composite
+    result = (model_composite.rename(list(BANDS[:5]))
               .addBands(terrain.select(["elevation", "slope", "aspect"], list(BANDS[5:8])))
               .addBands(fallback).addBands(land).addBands(anomaly))
     if include_built_probability:
         result = result.addBands(cover.select("built").updateMask(dw.select("label").count().gte(3)).rename(BUILT_PROB_BAND))
     if include_band_toa:
-        result = result.addBands(band_fallback.updateMask(composite.mask()).rename(list(BAND_TOA)))
+        flags = band_fallback.updateMask(composite.mask())
+        flags = flags.select(REFLECTANCE) if local_layers else flags
+        result = result.addBands(flags.rename(list(BAND_TOA)))
+    if local_layers:
+        result = result.addBands(composite.select(["B3"], ["green"])).addBands(dw.select("label").mode().rename("label"))
+        result = result.addBands(cover.select(["built", "trees"]))
     return result.clip(region).toFloat(), {"sr_scenes": sr_count, "matched_toa_scenes": toa_count}
 
 
@@ -176,29 +197,55 @@ def annual_path(root: Path, year: int) -> Path:
     return root / "forecast_annual" / f"annual_{year}.tif"
 
 
-def validate_inputs(root: Path):
+def local_forecast_years(root: Path):
+    """Use the full evaluation when available, or the fixed two-snapshot scenario."""
+    from local_screening import cached_years
+
+    cached = tuple(year for year in cached_years(root) if annual_path(root, year).is_file())
+    if cached == tuple(YEARS):
+        return cached
+    return PAIR_YEARS if all(year in cached for year in PAIR_YEARS) else ()
+
+
+def validate_inputs(root: Path, *, years=tuple(YEARS)):
     """Check alignment, provenance and reflectance health on the analysis mask."""
-    manifest = json.loads((root / "forecast_inputs.json").read_text(encoding="utf-8"))
+    years = tuple(years)
+    if not years:
+        raise ValueError("No local forecast years were selected.")
+    if years == PAIR_YEARS:
+        # Older downloads publish forecast_inputs.json only for full archives.
+        from local_screening import cached_years
+
+        if not set(years).issubset(cached_years(root)):
+            raise ValueError("Download the completed 2021 and 2026 seasons before running a paired forecast.")
+        archive = json.loads((root / "download_manifest.json").read_text(encoding="utf-8"))
+        manifest = {"schema": SCHEMA, "provenance": archive.get("provenance"),
+                    "sources": archive.get("sources", []), "dry_season": archive.get("season"),
+                    "scene_counts": {str(year): archive["years"][str(year)].get("scene_counts", {}) for year in years}}
+    else:
+        manifest = json.loads((root / "forecast_inputs.json").read_text(encoding="utf-8"))
     if manifest.get("schema") != SCHEMA or manifest.get("provenance") not in {"REAL", "SYNTHETIC"}:
         raise ValueError("Forecast inputs need a recognized schema and provenance.")
     boundaries = gpd.read_file(root / "aoi_boundaries.geojson")
     selected = boundaries.loc[boundaries["name"] == "official_esz_boundary"]
     official = not selected.empty
     if not official:
-        selected = boundaries.loc[boundaries["name"] == "analytical_buffer_5km"]
+        selected = boundaries.loc[boundaries["name"].isin(["analytical_buffer_5km", "analytical_buffer"])]
     if selected.empty or selected.crs is None:
-        raise ValueError("Forecast inputs need an official ESZ or 5 km proxy geometry with a CRS.")
+        raise ValueError("Forecast inputs need an official ESZ or analytical buffer geometry with a CRS.")
     health = {}
-    for year in YEARS:
+    for year in years:
         with rasterio.open(annual_path(root, year)) as source:
             if source.descriptions != annual_bands(BUILT_PROB_BAND in source.descriptions, BAND_TOA[0] in source.descriptions) or source.nodata != NODATA:
                 raise ValueError(f"{year}: forecast bands or nodata differ from the {SCHEMA} contract.")
-            if year == YEARS.start:
+            if year == years[0]:
                 profile = source.profile
                 transform = source.transform
                 if (not source.crs or not source.crs.is_projected or source.crs.linear_units_factor[1] != 1
                         or transform.a != 10 or transform.e != -10 or transform.b != 0 or transform.d != 0):
                     raise ValueError("Forecast inputs need an aligned, north-up projected 10 m grid in metres.")
+                if years == PAIR_YEARS and source.crs != "EPSG:32643":
+                    raise ValueError("The local two-season archive requires EPSG:32643.")
                 geom = selected.to_crs(source.crs).geometry.union_all()
                 if not geom.is_valid or geom.is_empty:
                     raise ValueError("Invalid analysis boundary geometry.")

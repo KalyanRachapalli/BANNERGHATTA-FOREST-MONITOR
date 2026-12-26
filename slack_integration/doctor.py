@@ -30,8 +30,6 @@ def _local(settings: Settings, enabled: bool) -> bool:
         print("No usable destination. Set SLACK_BOT_TOKEN and a private Slack channel ID in .env.")
         ready = False
     print("Coordinate privacy configuration passed.")
-    if settings.allow_exact and settings.privacy == "exact":
-        print("Privacy warning. Exact coordinates will be shared. Set SLACK_COORDINATE_PRIVACY=coarse to disable exact sharing.")
     quiet = "configured" if settings.quiet_hours is not None else "off"
     print(f"Quiet hours {quiet}.")
     try:

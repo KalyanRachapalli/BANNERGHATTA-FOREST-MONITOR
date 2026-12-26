@@ -25,6 +25,13 @@
         }
       },
       {
+        "type": "section",
+        "text": {
+          "type": "plain_text",
+          "text": "Field verification and official boundary/land records are required before any action."
+        }
+      },
+      {
         "type": "context",
         "elements": [
           {

@@ -15,18 +15,15 @@ from threading import Lock
 from time import monotonic
 from typing import Any
 
-import folium
 import geopandas as gpd
 import joblib
 import numpy as np
 import pandas as pd
 import rasterio
 import streamlit as st
-from folium.plugins import DualMap
 from rasterio.features import geometry_mask
 from rasterio.warp import Resampling, calculate_default_transform, reproject
 from rasterio.warp import transform as transform_coords
-from streamlit_folium import st_folium
 
 from atomic_io import atomic_path
 from config import (
@@ -41,14 +38,18 @@ from config import (
     PipelineSettings,
 )
 from core import RunSettings, run_pipeline
+from core.pipeline import screening_dates
 from field_exports import (
     patrol_brief_pdf,
+    study_boundary,
     zones_to_gpx,
     zones_to_kml,
 )
 from forecast_ui import TAB_NAMES as FORECAST_TABS
-from forecast_ui import render_forecast_tabs
+from forecast_ui import render_forecast_tabs, render_local_workspace
 from gee_pipeline import EarthEngineSetupError, seasonal_offset_days
+from map_ui import WEB_CRS, leaflet_bounds, map_raster, render_maps
+from model_reporting import WEAK_RANK_WARNING, spatial_comparison_rows, weak_spatial_rank
 from run_metadata import (
     add_csv_provenance,
     csv_provenance_comment,
@@ -172,6 +173,10 @@ def _required_run_artifacts(run_directory: Path) -> tuple[Path, ...]:
     )
 
 
+class LiveDownloadRequired(ValueError):
+    """The selected live analysis requires permission to download imagery."""
+
+
 def _run_settings(parameters: dict[str, Any], project: str, directory: Path) -> RunSettings:
     official_esz = parameters.get("official_esz_path")
     precomputed = parameters.get("precomputed_directory")
@@ -215,7 +220,8 @@ def _start_live_job(settings: RunSettings):
         project = payload["pipeline"].pop("gee_project_id")
         with atomic_path(directory / "worker_settings.json") as temporary:
             temporary.write_text(json.dumps(payload, default=str), encoding="utf-8")
-        live_run = LiveRun.open(directory, period=(settings.past_date, settings.current_date))
+        live_run = LiveRun.open(directory, period=(settings.past_date, settings.current_date),
+                                mode=settings.mode, scale=settings.pipeline.scale_meters)
         command = [sys.executable, "-m", "core.live_worker", str(directory)]
         if live_run:
             command.append(live_run.attempt)
@@ -271,12 +277,12 @@ def _cancel_live_job(process, live_run, stage) -> None:
 
 def _run_or_load(parameters: dict[str, Any], gee_project_id: str, *, allow_live: bool = False, progress=None) -> tuple[ArtifactBundle, Path, dict[str, Any], list[dict[str, Any]], Any]:
     """Build inputs and model outputs once for an upstream-parameter hash."""
+    screening_dates(parameters["past_date"], parameters["current_date"],
+                    selected_second=parameters.get("selected_current_date"),
+                    same_season=bool(parameters.get("same_season", False)))
     run_directory = Path(parameters["saved_run_directory"]) if parameters.get("saved_run_directory") else CACHE_DIR / "runs" / _parameter_hash(parameters)
     bundle = artifact_bundle(run_directory / "input")
     output_directory, probability_path, metrics_path = _pipeline_paths(run_directory)
-    official_esz_path = Path(parameters["official_esz_path"]) if parameters.get("official_esz_path") else None
-    settings = PipelineSettings(gee_project_id=gee_project_id, scale_meters=int(parameters["scale_meters"]),
-                                official_esz_path=official_esz_path)
     screening_directory = run_directory / "screening"
     required = _required_run_artifacts(run_directory)
     missing = [path for path in required if not path.is_file()]
@@ -295,22 +301,11 @@ def _run_or_load(parameters: dict[str, Any], gee_project_id: str, *, allow_live:
         if parameters.get("saved_run_directory"):
             raise ValueError("Saved run is incomplete: " + ", ".join(str(p) for p in missing))
         if data_mode == "live" and not allow_live:
-            raise ValueError("Live cache miss: enable 'Allow new Earth Engine downloads' and select Run analysis, or load the saved live run.")
+            raise LiveDownloadRequired("Live cache miss: enable 'Allow new Earth Engine downloads' and select Run analysis, or load the saved live run.")
         st.info("Cache miss: building a new run. Missing: " + ", ".join(p.name for p in missing))
         run_directory.mkdir(parents=True, exist_ok=True)
-        result = run_pipeline(RunSettings(
-            pipeline=settings, output_directory=run_directory, mode=data_mode,
-            past_date=parameters["past_date"], current_date=parameters["current_date"],
-            selected_current_date=parameters.get("selected_current_date"),
-            same_season=bool(parameters.get("same_season", False)),
-            dndvi=float(parameters["dndvi"]), dndbi=float(parameters["dndbi"]),
-            robust_mad=bool(parameters.get("robust_mad", False)),
-            medium_threshold=float(parameters["medium_threshold"]),
-            high_threshold=float(parameters["high_threshold"]), samples=int(parameters["samples"]),
-            transition_years=int(parameters.get("transition_years", 2)),
-            include_osm_roads=bool(parameters.get("include_osm_roads", True)),
-            precomputed_directory=Path(parameters["precomputed_directory"]) if parameters.get("precomputed_directory") else None,
-        ), **({"progress": progress} if progress else {}))
+        result = run_pipeline(_run_settings(parameters, gee_project_id, run_directory),
+                              **({"progress": progress} if progress else {}))
         return result.bundle, result.model.probability_path, result.model.metrics, result.model.feature_importance, result.screening
     # A corrupt cache must report the error rather than silently launching ingestion.
     screening = load_screening_artifacts(bundle.stack_path, screening_directory)
@@ -328,24 +323,23 @@ def _load_high_zone_artifact(path: Path) -> gpd.GeoDataFrame:
 
 
 def _classified_overlay(probability_path: Path, medium_threshold: float, high_threshold: float, max_dimension: int = 1_400) -> tuple[np.ndarray, list[list[float]]]:
-    """Create a transparent WGS84 RGBA overlay, downsampling only for display."""
+    """Create a transparent Web Mercator RGBA overlay, downsampling only for display."""
     with rasterio.open(probability_path) as source:
         factor = max(source.width / max_dimension, source.height / max_dimension, 1.0)
         width, height = max(1, round(source.width / factor)), max(1, round(source.height / factor))
-        transform, width, height = calculate_default_transform(source.crs, "EPSG:4326", source.width, source.height, *source.bounds, dst_width=width, dst_height=height)
+        transform, width, height = calculate_default_transform(source.crs, WEB_CRS, source.width, source.height, *source.bounds, dst_width=width, dst_height=height)
         values = np.full((height, width), -9999.0, dtype="float32")
         reproject(
             rasterio.band(source, 1), values, src_transform=source.transform, src_crs=source.crs,
-            src_nodata=source.nodata, dst_transform=transform, dst_crs="EPSG:4326", dst_nodata=-9999.0,
+            src_nodata=source.nodata, dst_transform=transform, dst_crs=WEB_CRS, dst_nodata=-9999.0,
             resampling=Resampling.nearest,
         )
     rgba = np.zeros((height, width, 4), dtype="uint8")
     valid = values != -9999.0
-    rgba[valid & (values < medium_threshold)] = (59, 122, 87, 175)
-    rgba[valid & (values >= medium_threshold) & (values < high_threshold)] = (217, 130, 43, 185)
-    rgba[valid & (values >= high_threshold)] = (184, 58, 45, 195)
-    west, south, east, north = rasterio.transform.array_bounds(height, width, transform)
-    return rgba, [[south, west], [north, east]]
+    rgba[valid & (values < medium_threshold)] = (59, 122, 87, 255)
+    rgba[valid & (values >= medium_threshold) & (values < high_threshold)] = (217, 130, 43, 255)
+    rgba[valid & (values >= high_threshold)] = (184, 58, 45, 255)
+    return rgba, leaflet_bounds(rasterio.transform.array_bounds(height, width, transform))
 
 
 def _quality_summary(bundle: ArtifactBundle) -> dict[str, float] | None:
@@ -397,74 +391,47 @@ def _low_coverage_overlay(bundle: ArtifactBundle, max_dimension: int = 1_400) ->
         low = (((first > 0.5) | (second > 0.5) | missing) & inside).astype("uint8")
         factor = max(source.width / max_dimension, source.height / max_dimension, 1.0)
         width, height = max(1, round(source.width / factor)), max(1, round(source.height / factor))
-        transform, width, height = calculate_default_transform(source.crs, "EPSG:4326", source.width, source.height, *source.bounds, dst_width=width, dst_height=height)
+        transform, width, height = calculate_default_transform(source.crs, WEB_CRS, source.width, source.height, *source.bounds, dst_width=width, dst_height=height)
         values = np.zeros((height, width), dtype="uint8")
         reproject(low, values, src_transform=source.transform, src_crs=source.crs,
-                  dst_transform=transform, dst_crs="EPSG:4326", dst_nodata=0, resampling=Resampling.nearest)
+                  dst_transform=transform, dst_crs=WEB_CRS, dst_nodata=0, resampling=Resampling.nearest)
     rgba = np.zeros((height, width, 4), dtype="uint8")
-    rgba[values > 0] = (114, 86, 143, 175)
-    west, south, east, north = rasterio.transform.array_bounds(height, width, transform)
-    return rgba, [[south, west], [north, east]]
+    rgba[values > 0] = (114, 86, 143, 255)
+    return rgba, leaflet_bounds(rasterio.transform.array_bounds(height, width, transform))
 
 
-def _add_boundaries(map_object: folium.Map, boundaries: gpd.GeoDataFrame) -> None:
-    """Add labelled park and analytical-buffer outlines to one Folium map."""
-    for _, feature in boundaries.iterrows():
-        name = feature["name"]
-        color = "#1E4D3B" if name == "park_boundary" else "#D9822B"
-        label = "Park Boundary" if name == "park_boundary" else "5 km Analytical Buffer (ESZ Proxy)"
-        folium.GeoJson(feature.geometry.__geo_interface__, name=label, style_function=lambda _, c=color: {"color": c, "weight": 2, "fillOpacity": 0}).add_to(map_object)
-
-
-def _add_screening_layers(map_object: folium.Map, screening: Any) -> None:
-    """Add WGS84 screening polygons to the historical-change view."""
-    for frame, color, label in ((screening.vegetation_loss, "#B83A2D", "Candidate vegetation change"), (screening.new_built_up, "#D9822B", "Candidate built-up / quarrying")):
-        if not frame.empty:
-            folium.GeoJson(frame.to_crs("EPSG:4326").__geo_interface__, name=label, style_function=lambda _, c=color: {"color": c, "fillColor": c, "fillOpacity": 0.55, "weight": 1}).add_to(map_object)
-
-
-def _render_map(bundle: ArtifactBundle, screening: Any, probability_path: Path, medium_threshold: float, high_threshold: float, show_boundaries: bool = True, historical_only: bool = False, risk_only: bool = False, show_low_coverage: bool = False) -> None:
-    """Render a DualMap first, falling back to two independent Folium maps."""
-    boundaries = gpd.read_file(bundle.boundaries_path)
-    centre = boundaries[boundaries["name"] == "park_boundary"].geometry.iloc[0].centroid
-    location = [centre.y, centre.x]
-    overlay, bounds = _classified_overlay(probability_path, medium_threshold, high_threshold)
-    quality_overlay = _low_coverage_overlay(bundle) if show_low_coverage and not risk_only else None
-    try:
-        dual = DualMap(location=location, zoom_start=11, tiles="OpenStreetMap")
-        if show_boundaries:
-            _add_boundaries(dual.m1, boundaries)
-            _add_boundaries(dual.m2, boundaries)
-        if not risk_only:
-            _add_screening_layers(dual.m1, screening)
-            if quality_overlay is not None:
-                folium.raster_layers.ImageOverlay(quality_overlay[0], bounds=quality_overlay[1], name="Low image coverage (unknown pixels)", opacity=1).add_to(dual.m1)
-        if not historical_only:
-            folium.raster_layers.ImageOverlay(overlay, bounds=bounds, name="Relative susceptibility rank", opacity=1).add_to(dual.m2)
-        folium.LayerControl().add_to(dual.m1)
-        folium.LayerControl().add_to(dual.m2)
-        st_folium(dual, use_container_width=True, height=560, key="dual_map")
-    except Exception as exc:  # noqa: BLE001 - Folium render failures can originate in optional plugins
-        LOGGER.warning("Dual map rendering failed; using two-map fallback: %s", exc)
-        left, right = st.columns(2)
-        with left:
-            historical = folium.Map(location=location, zoom_start=11)
-            if show_boundaries:
-                _add_boundaries(historical, boundaries)
-            if not risk_only:
-                _add_screening_layers(historical, screening)
-                if quality_overlay is not None:
-                    folium.raster_layers.ImageOverlay(quality_overlay[0], bounds=quality_overlay[1], name="Low image coverage (unknown pixels)", opacity=1).add_to(historical)
-            folium.LayerControl().add_to(historical)
-            st_folium(historical, use_container_width=True, height=500, key="historical_map")
-        with right:
-            susceptibility = folium.Map(location=location, zoom_start=11)
-            if show_boundaries:
-                _add_boundaries(susceptibility, boundaries)
-            if not historical_only:
-                folium.raster_layers.ImageOverlay(overlay, bounds=bounds, name="Relative susceptibility rank", opacity=1).add_to(susceptibility)
-            folium.LayerControl().add_to(susceptibility)
-            st_folium(susceptibility, use_container_width=True, height=500, key="susceptibility_map")
+def _render_map(bundle: ArtifactBundle, screening: Any, probability_path: Path, medium_threshold: float, high_threshold: float, show_boundaries: bool = True, historical_only: bool = False, risk_only: bool = False, show_low_coverage: bool = False, high_zones: gpd.GeoDataFrame | None = None) -> None:
+    """Render the same Leaflet controls in individual and synchronized views."""
+    boundaries = gpd.read_file(bundle.boundaries_path).to_crs("EPSG:4326")
+    west, south, east, north = boundaries.total_bounds
+    bounds = [[float(south), float(west)], [float(north), float(east)]]
+    panes: list[dict[str, Any]] = []
+    if not risk_only:
+        vectors = []
+        for key, frame, label in (
+            ("loss", screening.vegetation_loss, "Candidate vegetation change"),
+            ("built", screening.new_built_up, "Candidate built-up or quarrying"),
+        ):
+            if frame is not None and not frame.empty:
+                geo = frame.to_crs("EPSG:4326").to_json(na="null", drop_id=True)
+                vectors.append({"key": key, "label": label, "geo": json.loads(geo)})
+        rasters = []
+        quality = _low_coverage_overlay(bundle) if show_low_coverage else None
+        if quality is not None:
+            rasters.append(map_raster(*quality, "quality", "Low image coverage"))
+        panes.append({"label": "Historical change screening", "vectors": vectors, "rasters": rasters})
+    if not historical_only:
+        overlay, preview_bounds = _classified_overlay(probability_path, medium_threshold, high_threshold)
+        rank = map_raster(overlay, preview_bounds, "rank", "Relative susceptibility rank",
+                          medium=medium_threshold, high=high_threshold)
+        vectors = []
+        if high_zones is not None and not high_zones.empty:
+            zones = high_zones.to_crs("EPSG:4326").to_json(na="null", drop_id=True)
+            vectors.append({"key": "historic-zones", "label": "High-priority areas",
+                            "geo": json.loads(zones), "visible": False})
+        panes.append({"label": "Relative susceptibility", "rasters": [rank], "vectors": vectors})
+    render_maps(panes, bounds, boundaries=json.loads(boundaries.to_json(na="null", drop_id=True)),
+                show_boundaries=show_boundaries, height=530)
 
 
 def _metric_mean_std(metrics: dict[str, Any], key: str) -> str:
@@ -563,14 +530,19 @@ def main() -> None:
     """, unsafe_allow_html=True)
     st.title("🌿 Bannerghatta Forest Monitor")
     st.caption("Satellite change screening and relative susceptibility rank for patrol-priority mapping")
+    local_panel = st.container()
     with st.sidebar:
         st.header("Analysis controls")
         st.caption("Choose a demo or connect your Earth Engine project.")
         gee_project_id = st.text_input("GEE_PROJECT_ID", value=PipelineSettings().gee_project_id, type="password")
         data_mode = st.selectbox(
-            "Input data", ["Offline synthetic demo", "Live Earth Engine", "Precomputed local bundle"],
+            "Input data", ["Offline synthetic demo", "Live Earth Engine", "Precomputed local bundle", "Local annual archive"],
             help="Synthetic mode is fully offline. A precomputed bundle uses local files and needs no Earth Engine login.",
         )
+        if data_mode == "Local annual archive":
+            with local_panel:
+                render_local_workspace()
+            return
         synthetic = data_mode == "Offline synthetic demo"
         precomputed_directory = ""
         if data_mode == "Precomputed local bundle":
@@ -606,18 +578,22 @@ def main() -> None:
                                    help="Derives per-run cutoffs from stable pixels; results remain screening candidates and the sensitivity sweep is shown below.")
         medium_threshold = st.slider("Medium priority starts (relative susceptibility rank)", 1, 69, int(DEFAULT_MEDIUM_RISK_PERCENT))
         high_threshold = st.slider("High priority starts (relative susceptibility rank)", medium_threshold + 1, 100, int(DEFAULT_HIGH_RISK_PERCENT))
-        scale = st.selectbox("Pixel size", [10, 20, 30], index=0, format_func=lambda value: f"{value} m")
+        scale = st.selectbox("Pixel size", [10, 20, 30], index=1 if data_mode == "Live Earth Engine" else 0,
+                             format_func=lambda value: f"{value} m")
         transition_years = st.selectbox("Training and validation transition", [1, 2, 3], index=1, format_func=lambda value: f"{value}-year change", help="The held-out test remains the 2023→2026 three-year comparison so it stays comparable to the current baseline.")
         samples = st.number_input("Training samples", min_value=5_000, max_value=20_000, value=DEFAULT_TOTAL_SAMPLES, step=1_000,
                                   help="Spatially thinned, class-balanced labeled pixels. Larger samples increase runtime and do not guarantee better accuracy.")
         include_osm_roads = st.toggle("Use current OSM road distance", value=True, help="Road data has no reliable historical date. Turn this off to train without the current road layer.")
         if data_mode == "Precomputed local bundle" and not precomputed_directory.strip():
             st.info("Enter the folder path for a precomputed bundle before running.")
-        run_requested = st.button("Run analysis", type="primary", use_container_width=True)
         allow_live = st.checkbox("Allow new Earth Engine downloads", value=False,
                                  help="Required before a live cache miss can download imagery and retrain.")
+        run_requested = st.button("Run analysis", type="primary", use_container_width=True)
         load_saved = st.button("Load saved live run", disabled=not (CACHE_DIR / "live-final-20m" / "run_config.json").is_file())
-        if st.button("Clear cache"):
+        live_job_lock, live_jobs = _live_jobs()
+        with live_job_lock:
+            live_running = any(process.poll() is None for process, _ in live_jobs.values())
+        if st.button("Clear cache", disabled=live_running):
             cache_runs = CACHE_DIR / "runs"
             if cache_runs.exists():
                 shutil.rmtree(cache_runs)
@@ -626,11 +602,13 @@ def main() -> None:
             st.success("Local cache cleared.")
     # Display cutoffs only reclassify the cached percentile-rank raster.
     effective_comparison_date = comparison_date
-    if same_season:
+    if not load_saved and (run_requested or not st.session_state.get("saved_parameters")):
         try:
-            effective_comparison_date = comparison_date.replace(month=past_date.month, day=past_date.day)
-        except ValueError:
-            effective_comparison_date = comparison_date.replace(month=2, day=28)
+            _, effective_comparison_date = screening_dates(past_date.isoformat(), comparison_date.isoformat(),
+                                                           same_season=same_season)
+        except ValueError as exc:
+            st.error(str(exc))
+            return
     parameters = {"past_date": past_date.isoformat(), "current_date": effective_comparison_date.isoformat(), "selected_current_date": comparison_date.isoformat(), "same_season": same_season, "transition_years": transition_years, "buffer_meters": 5_000, "dndvi": dndvi, "dndbi": dndbi, "robust_mad": robust_mad, "medium_threshold": medium_threshold, "high_threshold": high_threshold, "samples": int(samples), "scale_meters": scale, "synthetic": synthetic, "include_osm_roads": include_osm_roads, "official_esz_path": official_esz_path, "data_mode": "synthetic" if synthetic else ("precomputed" if data_mode == "Precomputed local bundle" else "live"), "precomputed_directory": precomputed_directory}
     if not run_requested and not load_saved and st.session_state.get("saved_parameters"):
         parameters = st.session_state["saved_parameters"]
@@ -711,8 +689,15 @@ def main() -> None:
                     parameters, gee_project_id, allow_live=allow_live,
                     progress=lambda stage: status.update(label=f"Running: {stage}"),
                 )
-                status.update(label="Analysis ready", state="complete")
+                last_duration = st.session_state.get("last_live_duration")
+                label = f"Analysis ready · {last_duration[1]:.0f}s" if last_duration and last_duration[0] == directory else "Analysis ready"
+                status.update(label=label, state="complete")
             st.session_state[state_key] = (state_hash, bundle, probability_path, metrics, importance, screening)
+        except LiveDownloadRequired:
+            status.update(label="Waiting for download permission", state="complete")
+            st.info("No saved analysis matches these settings. Select **Allow new Earth Engine downloads**, then **Run analysis**.")
+            render_forecast_tabs()
+            return
         except EarthEngineSetupError as exc:
             st.error(str(exc))
             render_forecast_tabs()
@@ -794,8 +779,11 @@ def main() -> None:
         cards[3].metric("High-priority polygons", f"{high_count:,}")
         st.markdown("**Map key:** 🟥 candidate vegetation loss · 🟨 candidate built-up/quarrying · 🟩 lower · 🟧 medium · 🟥 higher relative susceptibility rank")
         st.info("The relative susceptibility rank is an empirical percentile of the current model score. It is not a calibrated future probability or confirmation of encroachment.")
+        st.caption(f"Repeated spatial CV ROC-AUC (mean ± SD): {_metric_mean_std(metrics, 'roc_auc')}")
+        if weak_spatial_rank(metrics):
+            st.warning(WEAK_RANK_WARNING)
         st.subheader("Change and priority map")
-        _render_map(bundle, screening, probability_path, float(medium_threshold), float(high_threshold), show_boundaries)
+        _render_map(bundle, screening, probability_path, float(medium_threshold), float(high_threshold), show_boundaries, high_zones=high_zones)
     with tabs[1]:
         if actual_synthetic:
             st.warning(SYNTHETIC_BANNER)
@@ -1071,8 +1059,7 @@ def main() -> None:
             st.caption("Each domain-specific relative susceptibility rank layer is ranked within its own eligible domain. A nodata pixel means the pixel is outside that model's domain or lacks valid predictor data.")
             st.dataframe(pd.DataFrame([
                 {"Model": label.replace("_", " ").title(), "Status": result.get("status", "not recorded"),
-                 "Eligible pixels": result.get("domain_pixels"), "Candidate pixels": result.get("positive_pixels"),
-                 "Spatial holdout ROC-AUC": result.get("spatial_holdout", {}).get("roc_auc")}
+                 "Eligible pixels": result.get("domain_pixels"), "Candidate pixels": result.get("positive_pixels")}
                 for label, result in domain_models.items()
             ]), hide_index=True, use_container_width=True)
             for label, filename in (("Vegetation-loss relative susceptibility rank GeoTIFF", "vegetation_loss_susceptibility.tif"),
@@ -1098,10 +1085,14 @@ def main() -> None:
             st.download_button("Download relative susceptibility rank × uncertainty layer", bivariate_path.read_bytes(), "rank_uncertainty_bivariate.tif", "image/tiff")
         m1, m2, m3 = st.columns(3)
         m1.metric("Spatial CV accuracy", _metric_mean_std(metrics, "accuracy"))
-        m2.metric("Spatial CV ROC-AUC", _metric_mean_std(metrics, "roc_auc"))
+        m2.metric("Spatial CV ROC-AUC (mean ± SD)", _metric_mean_std(metrics, "roc_auc"))
         m3.metric("Validation blocks", str(metrics.get("total_blocks", "Unavailable")))
         if metrics.get("low_confidence_validation"):
             st.warning("Few spatial blocks were available, so validation scores may be unstable.")
+        if weak_spatial_rank(metrics):
+            st.warning(WEAK_RANK_WARNING)
+        st.markdown("#### Spatial model and baselines")
+        st.dataframe(spatial_comparison_rows(metrics), hide_index=True)
         comparisons = metrics.get("model_comparisons", {})
         if comparisons:
             st.markdown("#### Same-fold baselines and ablations")
@@ -1183,7 +1174,7 @@ def main() -> None:
                     st.dataframe(pd.DataFrame(temporal_importance), hide_index=True, use_container_width=True)
         else:
             st.info("Annual temporal comparison is unavailable; the current spatial relative susceptibility rank is still shown.")
-        _render_map(bundle, screening, probability_path, float(medium_threshold), float(high_threshold), show_boundaries, risk_only=True)
+        _render_map(bundle, screening, probability_path, float(medium_threshold), float(high_threshold), show_boundaries, risk_only=True, high_zones=high_zones)
     with tabs[3]:
         if actual_synthetic:
             st.warning(SYNTHETIC_BANNER)
@@ -1225,9 +1216,13 @@ def main() -> None:
         if high_geojson.exists():
             downloads = st.columns(3)
             downloads[0].download_button("Download high-priority GeoJSON", high_geojson.read_bytes(), "high_susceptibility_zones.geojson", "application/geo+json")
-            downloads[1].download_button("Download high-priority KML", zones_to_kml(high_zones), "high_susceptibility_zones.kml", "application/vnd.google-earth.kml+xml")
+            try:
+                clipped_kml = zones_to_kml(high_zones, boundary=study_boundary(bundle.boundaries_path))
+                downloads[1].download_button("Download high-priority KML", clipped_kml, "high_susceptibility_zones.kml", "application/vnd.google-earth.kml+xml")
+            except (OSError, ValueError) as exc:
+                downloads[1].warning(f"KML export unavailable: {exc}")
             downloads[2].download_button("Download GPX patrol points", zones_to_gpx(high_zones), "high_susceptibility_patrol_points.gpx", "application/gpx+xml")
-            st.download_button("Download one-page field brief (PDF)", patrol_brief_pdf(high_zones), "bannerghatta_field_brief.pdf", "application/pdf")
+            st.download_button("Download one-page field brief (PDF)", patrol_brief_pdf(high_zones, metrics=metrics), "bannerghatta_field_brief.pdf", "application/pdf")
         st.caption("Road distances use the current OSM snapshot; boundary distances use the 5 km analysis-buffer edge. Neither is an official access or legal-boundary determination.")
     render_forecast_tabs(tabs[4:])
     with st.expander("Rainfall context and interpretation"):

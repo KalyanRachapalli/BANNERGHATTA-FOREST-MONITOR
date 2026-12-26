@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import base64
 import json
 import logging
 import sqlite3
@@ -13,6 +14,7 @@ from .config import Settings
 from .outbox import MAX_ATTEMPTS, RETRY_DELAYS, Job, Outbox
 
 LOG = logging.getLogger(__name__)
+ATTACHMENT_LIMIT = 20 * 1024 * 1024
 
 
 @dataclass(frozen=True)
@@ -23,8 +25,25 @@ class Delivery:
 
 def dry_run(delivery: Delivery, purpose: str) -> str:
     """Serialize the outbound message and attachment contents without transport."""
+    attachments = []
+    for item in delivery.attachments:
+        content = item["content"]
+        attachments.append({**item, "content": base64.b64encode(content).decode("ascii"),
+                            "encoding": "base64"} if isinstance(content, bytes) else item)
     return json.dumps({"purpose": purpose, "message": delivery.message,
-                       "attachments": delivery.attachments}, indent=2, ensure_ascii=False)
+                       "attachments": attachments}, indent=2, ensure_ascii=False)
+
+
+def _uploadable(attachments: list[dict]) -> list[dict]:
+    allowed = []
+    for item in attachments:
+        content = item.get("content")
+        size = len(content.encode("utf-8")) if isinstance(content, str) else len(content) if isinstance(content, bytes) else 0
+        if 0 < size <= ATTACHMENT_LIMIT:
+            allowed.append(item)
+        else:
+            LOG.warning("A Slack attachment was skipped because it was empty or exceeded 20 MiB")
+    return allowed
 
 
 def _send(settings: Settings, outbox: Outbox, job: Job, render, client) -> None:
@@ -42,19 +61,21 @@ def _send(settings: Settings, outbox: Outbox, job: Job, render, client) -> None:
         outbox.checkpoint(job, receipt, target.channel)
     else:
         receipt = job.receipt
-    if delivery.attachments and target.channel:
+    attachments = _uploadable(delivery.attachments) if target.channel else []
+    if attachments:
         if receipt["channel"] != target.channel or not receipt["thread_ts"]:
             raise DeliveryError("attachment destination changed")
         if "file_links" not in receipt:
-            links = client.upload(target, delivery.attachments, receipt["thread_ts"])
+            links = client.upload(target, attachments, receipt["thread_ts"])
             receipt = {**receipt, "file_links": links or {}}
             outbox.checkpoint(job, receipt, target.channel)
         if receipt["file_links"] and receipt.get("message_ts"):
             blocks = list(delivery.message["blocks"])
+            filenames = {item["filename"] for item in attachments}
             buttons = [{"type": "button", "text": {"type": "plain_text", "text": f"Download {extension.upper()}"},
                         "url": url, "action_id": f"download_{extension}"}
                        for filename, url in receipt["file_links"].items()
-                       if (extension := filename.rsplit(".", 1)[-1]) in ("gpx", "kml")]
+                       if filename in filenames and (extension := filename.rsplit(".", 1)[-1]) in ("gpx", "kml", "pdf")]
             if buttons:
                 blocks.append({"type": "actions", "elements": buttons})
                 client.update(target, {**delivery.message, "blocks": blocks}, receipt["message_ts"])

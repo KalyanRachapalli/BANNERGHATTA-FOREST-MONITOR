@@ -18,7 +18,6 @@ Create a private Slack test channel with only you as a human member. Invite the 
 ```dotenv
 SLACK_ENABLED=1
 SLACK_COORDINATE_PRIVACY=coarse
-SLACK_ALLOW_EXACT=0
 SLACK_OUTBOX=.cache/slack/private-test.sqlite3
 SLACK_DASHBOARD_BASE_URL=
 ```
@@ -31,6 +30,8 @@ Run the offline check first. The online check contacts Slack to verify authentic
 .\.venv\Scripts\python.exe -m slack_integration.doctor --offline
 .\.venv\Scripts\python.exe -m slack_integration.doctor
 ```
+
+To send a generic message to the private test channel, run `.\.venv\Scripts\python.exe .\scripts\test_slack.py --send` from the project root.
 
 ## 4. Test one real completed forecast
 

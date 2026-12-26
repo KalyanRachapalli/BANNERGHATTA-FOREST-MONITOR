@@ -13,7 +13,7 @@ from uuid import uuid4
 
 from .config import Settings, load_settings
 from .messages import LIVE, STAGES, years
-from .notify import descriptor
+from .notify import descriptor, start_details
 from .outbox import Outbox
 from .secrets import protected
 
@@ -38,8 +38,12 @@ class LiveRun:
         self.settings = settings
         self.attempt = attempt
 
+    @property
+    def run_id(self) -> str:
+        return hashlib.sha256(self.attempt.encode()).hexdigest()[:20]
+
     @classmethod
-    def open(cls, directory: Path, *, attempt=None, period=()):
+    def open(cls, directory: Path, *, attempt=None, period=(), mode=None, scale=None):
         try:
             settings = load_settings()
             if not settings.active:
@@ -48,10 +52,15 @@ class LiveRun:
             payload = descriptor(directory, LIVE)
             if parsed := years(period):
                 payload["period"] = parsed
+            payload.update(start_details(mode, period, scale))
             queue = Outbox(settings.outbox)
+            now = time()
             with closing(queue._connect()) as db, db:
-                db.execute("INSERT OR IGNORE INTO live_runs(attempt, payload, created) VALUES (?, ?, ?)",
-                           (run.attempt, protected(json.dumps(payload)), time()))
+                inserted = db.execute("INSERT OR IGNORE INTO live_runs(attempt, payload, created) VALUES (?, ?, ?)",
+                                      (run.attempt, protected(json.dumps(payload)), now))
+                if inserted.rowcount and mode and settings.destination("alerts").enabled:
+                    queue._insert(db, run.run_id, "started", "alerts", payload, now=now,
+                                  due=settings.delivery_time(now))
             return run
         except (OSError, ValueError, sqlite3.Error, KeyError, RuntimeError):
             LOG.warning("Slack live run could not be tracked")
@@ -78,7 +87,6 @@ class LiveRun:
     def _finish(self, event, stage, seconds):
         now = time()
         purpose = "alerts" if event == "finished" else "errors"
-        run_id = hashlib.sha256(self.attempt.encode()).hexdigest()[:20]
         queue = Outbox(self.settings.outbox)
         with closing(queue._connect()) as db, db:
             db.execute("BEGIN IMMEDIATE")
@@ -92,7 +100,10 @@ class LiveRun:
             if seconds is not None:
                 payload["seconds"] = seconds
             if self.settings.destination(purpose).enabled:
-                queue._insert(db, run_id, event, purpose, payload, now=now,
+                queue._insert(db, self.run_id, event, purpose, payload, now=now,
+                              due=self.settings.delivery_time(now))
+            if event == "finished" and self.settings.destination("patrol").enabled:
+                queue._insert(db, self.run_id, "patrol", "patrol", payload, now=now,
                               due=self.settings.delivery_time(now))
             db.execute("UPDATE live_runs SET terminal=? WHERE attempt=?", (event, self.attempt))
 

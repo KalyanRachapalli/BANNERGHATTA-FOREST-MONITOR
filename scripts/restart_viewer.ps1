@@ -21,7 +21,7 @@ if ($listeners.Count -gt 0) {
     }
     $existingViewer = Get-CimInstance Win32_Process -Filter "ProcessID = $($owners[0])"
     $escapedPython = [regex]::Escape($projectPython)
-    $viewerArguments = '(?:"?(?:' + [regex]::Escape($viewer) + '|web_ui[\\/]serve_ui\.py)"?)'
+    $viewerArguments = '(?:"?(?:' + [regex]::Escape($viewer) + '|(?:\.[\\/])?web_ui[\\/]serve_ui\.py)"?)'
     $pattern = '^"?' + $escapedPython + '"?\s+(?:(?:-B|-u)\s+)*' + $viewerArguments +
                '(?:\s|$)'
     if ($existingViewer.CommandLine -notmatch $pattern) {

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import csv
 import json
 import logging
 import math
@@ -26,10 +27,11 @@ os.environ["MPLCONFIGDIR"] = str(HERE / "generated" / "matplotlib")
 
 from slack_integration.config import health_status
 from web_ui.catalog import REPORTS, ROOT, Catalog, read_json, safe
-from web_ui.raster_view import feature_collection, render
+from web_ui.raster_view import feature_collection, ndvi_comparison, render
 
 LOG = logging.getLogger("bannerghatta.web")
 EXPORT_LOCK = Lock()
+PARK_PATROL_LIMIT = 50
 STATIC = {
     "index.html", "styles.css", "app.js", "map.js", "components.js", "assets/forest.svg",
     "assets/map-theme.js", "assets/map-theme.css", "assets/local-map-context.geojson",
@@ -41,11 +43,57 @@ FORMATS = {
 }
 
 
+def tree_to_built_evaluation():
+    folder = ROOT / "work" / "tree-to-built-final"
+    design = read_json(folder / "design.json")
+    holdout = read_json(folder / "final_holdout.json")
+    model = read_json(folder / "locked_model.json")["config"]
+    if model["name"] != holdout["variant"]:
+        raise ValueError("The experimental holdout does not match the saved locked model.")
+
+    names = {
+        "rf": "Random Forest",
+        "logistic": "Logistic Regression",
+        "hgb": "Histogram Gradient Boosting",
+        "blend": "Logistic Regression + Gradient Boosting",
+    }
+    with (folder / "development_summary.csv").open(encoding="utf-8-sig", newline="") as stream:
+        rows = {row["variant"]: row for row in csv.DictReader(stream)}
+    folds = design["development_repeats"] * design["development_folds_per_repeat"]
+    metrics = ("roc_auc_mean", "roc_auc_sd", "pr_auc_mean", "precision_top_5pct_mean")
+    comparisons = []
+    for family, name in names.items():
+        row = rows[f"nested_{family}"]
+        if int(row["scored_folds"]) == folds:
+            comparisons.append({"model": name, **{metric: float(row[metric]) for metric in metrics}})
+    return {
+        "period": [design["anchor_year"], design["endpoint_year"]],
+        "model": names[model["family"]],
+        "folds": folds,
+        "development": comparisons,
+        "holdout": {key: holdout[key] for key in (
+            "roc_auc", "pr_auc", "precision_top_5pct", "n", "positives",
+            "pending_manual_validation", "leakage_review_flag",
+        )},
+    }
+
+
 def json_bytes(obj):
     return json.dumps(obj, allow_nan=False, ensure_ascii=False, separators=(",", ":")).encode()
 
 
-def patrol(run, tier):
+def forecast_park_boundary(run):
+    from field_exports import forecast_study_boundary, study_boundary
+
+    if run.kind != "forecast":
+        raise KeyError("Park-only forecast zones")
+    relative = run.vector("park")
+    if relative is not None:
+        return study_boundary(run.checked_file(relative), park_only=True)
+    return forecast_study_boundary(run.root, run.manifest(), park_only=True)
+
+
+def patrol(run, tier, *, park_only=False):
     import geopandas as gpd
 
     key = "forecast-zones" if run.kind == "forecast" else "historic-zones"
@@ -55,6 +103,17 @@ def patrol(run, tier):
     zones = gpd.read_file(run.checked_file(relative)).to_crs("EPSG:4326")
     if zones.empty:
         return zones
+    if park_only:
+        boundary = forecast_park_boundary(run)
+        tier_zones = zones.loc[zones["tier"] == tier]
+        polygons = tier_zones.geometry
+        valid = polygons.notna() & polygons.is_valid & polygons.geom_type.isin(("Polygon", "MultiPolygon"))
+        inside = tier_zones.loc[valid]
+        inside = inside.loc[inside.geometry.covered_by(boundary)]
+        # The map marker and the saved GPX waypoint must also be within the park.
+        locations = gpd.GeoSeries(gpd.points_from_xy(inside.longitude, inside.latitude), index=inside.index,
+                                  crs=inside.crs)
+        return inside.loc[locations.covered_by(boundary)].head(PARK_PATROL_LIMIT).copy()
     if run.kind == "forecast":
         return zones.loc[zones["tier"] == tier].head(20)
     projected = zones.geometry.to_crs("EPSG:32643").centroid.to_crs("EPSG:4326")
@@ -64,7 +123,7 @@ def patrol(run, tier):
     return zones
 
 
-def export(run, tier, kind):
+def export(run, tier, kind, *, park_only=False):
     if kind == "csv" and run.kind == "historical":
         import geopandas as gpd
 
@@ -73,22 +132,42 @@ def export(run, tier, kind):
         layers = {attr: gpd.read_file(run.file(run.vector(key)))
                   for attr, key in (("vegetation_loss", "loss"), ("new_built_up", "built"))}
         return _change_summary_csv(SimpleNamespace(**layers), run.manifest()), "change_summary.csv"
-    zones = patrol(run, tier)
+    zones = patrol(run, tier, park_only=park_only)
     if zones.empty:
         raise FileNotFoundError("No patrol zones are saved for this tier.")
     with EXPORT_LOCK:
         if run.kind == "forecast" and kind in {"geojson", "gpx", "kml", "pdf"}:
+            from field_exports import forecast_study_boundary
             from forecast_exports import DISCLAIMER, export_zones
 
             period = "_".join(map(str, run.period))
+            scope = "_park" if park_only else ""
             label = kind.upper() if kind != "geojson" else "GeoJSON"
-            disclaimer = run.manifest().get("disclaimer", DISCLAIMER)
-            return export_zones(zones, run.provenance, label, run.period, disclaimer=disclaimer), (
-                f"bannerghatta_{period}_{run.provenance.lower()}_{tier.split()[0].lower()}.{kind}")
-        from field_exports import patrol_brief_pdf, zones_to_gpx, zones_to_kml
+            manifest = run.manifest()
+            disclaimer = manifest.get("disclaimer", DISCLAIMER)
+            boundary = None
+            if kind == "kml":
+                boundary = forecast_park_boundary(run) if park_only else forecast_study_boundary(run.root, manifest)
+            return export_zones(zones, run.provenance, label, run.period, disclaimer=disclaimer, boundary=boundary), (
+                f"bannerghatta_{period}_{run.provenance.lower()}{scope}_{tier.split()[0].lower()}.{kind}")
+        from field_exports import (
+            patrol_brief_pdf,
+            study_boundary,
+            zones_to_gpx,
+            zones_to_kml,
+        )
 
-        functions = {"gpx": zones_to_gpx, "kml": zones_to_kml, "pdf": patrol_brief_pdf}
-        return functions[kind](zones), f"bannerghatta_field_review.{kind}"
+        if kind == "kml":
+            relative = run.vector("park")
+            if relative is None:
+                raise FileNotFoundError("No saved study boundary for KML export.")
+            payload = zones_to_kml(zones, boundary=study_boundary(run.checked_file(relative)))
+        elif kind == "pdf":
+            reports, _ = run.get_reports(("metrics",))
+            payload = patrol_brief_pdf(zones, metrics=reports.get("metrics"))
+        else:
+            payload = zones_to_gpx(zones)
+        return payload, f"bannerghatta_field_review.{kind}"
 
 
 def evidence(run, priority):
@@ -224,6 +303,9 @@ class Handler(BaseHTTPRequestHandler):
         if parts == ["map-config"]:
             self.json({"cartoKey": os.environ.get("BANNERGHATTA_CARTO_BASEMAP_KEY", "").strip()})
             return
+        if parts == ["validation", "tree-to-built"]:
+            self.json(tree_to_built_evaluation())
+            return
         if parts == ["guide"]:
             self.send_file(ROOT / "VALIDATION_REVIEW_GUIDE.md", "text/markdown", "VALIDATION_REVIEW_GUIDE.md")
             return
@@ -241,12 +323,21 @@ class Handler(BaseHTTPRequestHandler):
             self.json(run.details())
         elif action == ["overview"]:
             self.json(safe(overview_stats(run)))
+        elif action == ["ndvi-comparison"]:
+            self.json(ndvi_comparison(run))
         elif action == ["reports"]:
             names = query.get("name", [])
             if any(name not in REPORTS for name in names):
                 raise KeyError(names)
             data, errors = run.get_reports(names)
             self.json({"reports": data, "errors": errors})
+        elif action == ["vector", "park"] and self.park_scope(query):
+            from shapely.geometry import mapping
+
+            self.json({"type": "FeatureCollection", "features": [{
+                "type": "Feature", "properties": {"name": "park_boundary"},
+                "geometry": mapping(forecast_park_boundary(run)),
+            }]})
         elif len(action) == 2 and action[0] == "vector":
             key = action[1]
             relative = run.vector(key)
@@ -262,12 +353,12 @@ class Handler(BaseHTTPRequestHandler):
             png, bounds = render(run, action[1], threshold, medium, high)
             self.bytes(png, "image/png", bounds=bounds)
         elif action == ["patrol"]:
-            frame = patrol(run, self.tier(query))
+            frame = patrol(run, self.tier(query), park_only=self.park_scope(query))
             self.json(safe(json.loads(frame.to_json(drop_id=True))))
         elif action == ["evidence"]:
             self.json(safe(evidence(run, int(query["priority"][0]))))
         elif len(action) == 2 and action[0] == "export" and action[1] in FORMATS:
-            data, name = export(run, self.tier(query), action[1])
+            data, name = export(run, self.tier(query), action[1], park_only=self.park_scope(query))
             self.bytes(data, FORMATS[action[1]], name=name)
         elif action == ["download"]:
             relative = query["file"][0]
@@ -280,6 +371,13 @@ class Handler(BaseHTTPRequestHandler):
                 self.send_file(path, mimetypes.guess_type(path)[0] or "application/octet-stream", path.name)
         else:
             raise KeyError(parts)
+
+    @staticmethod
+    def park_scope(query):
+        scope = query.get("scope", ["study"])[0]
+        if scope not in {"study", "park"}:
+            raise ValueError("Unknown patrol scope.")
+        return scope == "park"
 
     @staticmethod
     def tier(query):

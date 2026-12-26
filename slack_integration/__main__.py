@@ -53,9 +53,9 @@ def main(argv=None) -> int:
                 parser.error("Event and stage overrides are for --dry-run only.")
             if args.patrol_only and args.event:
                 parser.error("Choose either --patrol-only or --event.")
-            if (args.patrol_only or args.event == "patrol") and artifact != FORECAST:
-                parser.error("Patrol digests require a completed forecast.")
-            events = ("patrol",) if args.patrol_only else ("finished", "patrol") if artifact == FORECAST else ("finished",)
+            if (args.patrol_only or args.event == "patrol") and artifact == ARCHIVE:
+                parser.error("Patrol digests require a forecast or a historical run with a susceptibility model.")
+            events = ("patrol",) if args.patrol_only else ("finished",) if artifact == ARCHIVE else ("finished", "patrol")
             if args.event:
                 events = (args.event,)
             payload = descriptor(args.directory, artifact)

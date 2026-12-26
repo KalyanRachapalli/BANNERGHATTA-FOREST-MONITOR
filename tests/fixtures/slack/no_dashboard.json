@@ -21,7 +21,7 @@
         "type": "section",
         "text": {
           "type": "plain_text",
-          "text": "Independent holdout metrics are unavailable. Model validation is unavailable."
+          "text": "Independent holdout metrics are unavailable. Model validation is unavailable.\nField verification and official boundary/land records are required before any action."
         }
       },
       {

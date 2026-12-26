@@ -3,9 +3,12 @@ from __future__ import annotations
 
 import hashlib
 import json
+import logging
 import math
 import re
 import xml.etree.ElementTree as ET
+from datetime import date
+from io import BytesIO
 from pathlib import Path
 
 from .config import Settings, dashboard_base
@@ -16,7 +19,12 @@ FORECAST = "forecast_manifest.json"
 ARCHIVE = "period_summary.json"
 LIVE = "run_manifest.json"
 PATROL = "forecast_patrol_zones.geojson"
+HISTORICAL_PATROL = "model/high_susceptibility_zones.geojson"
 EVALUATION = "model/forecast_evaluation.json"
+INPUT_MODES = {"live": "Live Earth Engine", "precomputed": "Downloaded bundle",
+               "local": "Local annual archive", "synthetic": "Synthetic demonstration"}
+FIELD_CHECK = "Field verification and official boundary/land records are required before any action."
+LOG = logging.getLogger(__name__)
 EVENTS = {"failed": "Run failed", "cancelled": "Run cancelled", "stalled": "Run timed out",
           "stopped": "Run stopped", "unexpected": "Run ended unexpectedly"}
 
@@ -72,6 +80,16 @@ def years(values) -> tuple[int, ...]:
             return ()
         parsed.append(year)
     return tuple(parsed) if parsed[0] <= parsed[1] else ()
+
+
+def dates(values) -> tuple[str, ...]:
+    if not years(values):
+        return ()
+    try:
+        return tuple(str(value) if len(str(value)) == 4 else date.fromisoformat(value).isoformat()
+                     for value in values)
+    except ValueError:
+        return ()
 
 
 def _object(value) -> dict:
@@ -162,14 +180,35 @@ def _stats(source, fields):
     return lines
 
 
+def _boundary(source: dict) -> str:
+    boundary = _object(source.get("boundary"))
+    if boundary.get("official_esz_mask_applied") is True or source.get("official_esz_mask_applied") is True:
+        return "Boundary  Official ESZ GeoJSON"
+    metres = _number(boundary.get("analysis_buffer_m", source.get("analysis_buffer_m")), low=1, high=50_000)
+    return f"Boundary  {metres / 1000:g} km analysis buffer (proxy)" if metres else ""
+
+
+def _historical_metrics(root: Path) -> tuple[list[str], list[str]]:
+    metrics = _object(_optional(root, "model/model_metrics.json"))
+    lines = _stats(metrics, (("samples", "Model samples", "", 0),))
+    auc = _number(_object(metrics.get("holdout")).get("roc_auc"), high=1)
+    lines.append(f"Spatial holdout ROC-AUC (screening labels)  {auc:.3f}"
+                 if auc is not None else "Spatial holdout ROC-AUC unavailable.")
+    warnings = ["Model ranking is weak in this run; treat the ranks as low-confidence leads."] if auc is not None and auc < 0.65 else []
+    return lines, warnings
+
+
 _UNVALIDATED = "Independent holdout metrics are unavailable. Model validation is unavailable."
 
 
 def _has_holdout(root: Path, source: dict) -> bool:
     hashes = _object(source.get("artifacts"))
-    report = _object(_optional(root, EVALUATION, expected=hashes.get(EVALUATION) or
-                               hashes.get(EVALUATION.replace("/", "\\"))))
-    cohorts = report.get("cohorts")
+    raw = _object(_optional(root, EVALUATION, expected=hashes.get(EVALUATION) or
+                            hashes.get(EVALUATION.replace("/", "\\"))))
+    # Project the report onto the recorded provenance and numeric test scores.
+    # Archive input_hashes can contain absolute paths as keys.
+    report = {key: raw.get(key) for key in ("schema", "cache_key", "provenance")}
+    cohorts = raw.get("cohorts")
     return (all(report.get(key) == source.get(key) for key in ("schema", "cache_key", "provenance"))
             and isinstance(cohorts, list) and any(
                 _number(_object(model).get("pr_auc"), high=1) is not None
@@ -213,17 +252,22 @@ def _complete(root: Path, payload: dict, source: dict, workflow: str, period, se
         warnings = ["Independent field validation metrics are unavailable."]
     else:
         lines = _stats(_object(source.get("screening_summary")), (
-            ("vegetation_loss_area_ha", "Vegetation loss candidates", " ha", 1),
-            ("new_built_up_area_ha", "Built-up candidates", " ha", 1),
-            ("vegetation_loss_polygons", "Vegetation loss patches", "", 0),
-            ("new_built_up_polygons", "Built-up patches", "", 0),
+            ("vegetation_loss_area_ha", "Potential vegetation loss", " ha", 1),
+            ("new_built_up_area_ha", "Potential built-up change", " ha", 1),
+            ("vegetation_loss_polygons", "Potential vegetation loss patches", "", 0),
+            ("new_built_up_polygons", "Potential built-up change patches", "", 0),
         ))
         warnings = ["Independent field validation metrics are unavailable."] if source.get("validation_status") != "validated" else []
+        model_lines, model_warnings = _historical_metrics(root)
+        lines.extend(model_lines)
+        warnings.extend(model_warnings)
         if _object(source.get("warnings")).get("low_coverage_warning") is True:
             warnings.append("The saved run flagged low clear-observation coverage.")
     title = _title("Forecast completed" if workflow == "forecast" else "Historical screening completed", period)
+    if boundary := _boundary(source):
+        lines.append(boundary)
     summary = _section("\n".join([_duration(root, payload), *(lines or ["Headline statistics unavailable."])]))
-    sections = [summary, *([_section("\n".join(warnings))] if warnings else [])]
+    sections = [summary, _section("\n".join([*warnings, FIELD_CHECK]))]
     return Delivery(_card(title, sections, _context(workflow, source),
                           _link(settings, period, workflow, workflow, "Open in dashboard")))
 
@@ -256,40 +300,83 @@ def _road_band(value) -> str:
     return "Over 500 m"
 
 
-def _exports(waypoints, *, exact=False) -> list[dict]:
+def _exports(waypoints) -> list[dict]:
     if not waypoints:
         return []
     gpx = ET.Element("gpx", version="1.1", creator="Bannerghatta Forest Monitor", xmlns="http://www.topografix.com/GPX/1/1")
     kml = ET.Element("kml", xmlns="http://www.opengis.net/kml/2.2")
     document = ET.SubElement(kml, "Document")
     for lat, lon in waypoints:
-        label = "Exact patrol point" if exact else "Patrol grid centre"
+        label = "Patrol grid centre"
         ET.SubElement(ET.SubElement(gpx, "wpt", lat=lat, lon=lon), "name").text = label
         placemark = ET.SubElement(document, "Placemark")
         ET.SubElement(placemark, "name").text = label
         ET.SubElement(ET.SubElement(placemark, "Point"), "coordinates").text = f"{lon},{lat},0"
-    stem = "patrol-exact" if exact else "patrol-1km"
-    title = "Exact patrol points" if exact else "Coarse patrol points"
-    return [{"filename": f"{stem}.{extension}", "title": f"{title} ({extension.upper()})",
+    return [{"filename": f"patrol-1km.{extension}", "title": f"Coarse patrol points ({extension.upper()})",
              "content": ET.tostring(root, encoding="unicode", xml_declaration=True)}
             for extension, root in (("gpx", gpx), ("kml", kml))]
 
 
-def _patrol(root: Path, source, period, settings: Settings) -> Delivery:
-    data = _object(_read(root, PATROL, expected=_object(source.get("artifacts")).get(PATROL)))
-    features = data.get("features")
-    if not isinstance(features, list):
-        raise TypeError("Saved patrol features are missing.")
-    selected = {}
+def _patrol_brief(title: str, header: str, rows: list[str], boundary: str) -> dict:
+    from matplotlib.figure import Figure
+
+    figure = Figure(figsize=(8.3, 11.7))
+    figure.text(.08, .93, title, size=17, weight="bold")
+    figure.text(.08, .88, "Locations are 1 km grid centres.", size=10)
+    figure.text(.08, .85, boundary, size=10)
+    figure.text(.08, .80, "\n".join([header, *rows[:10]]), size=9, family="monospace", linespacing=1.7)
+    figure.text(.08, .10, FIELD_CHECK, size=9)
+    with BytesIO() as output:
+        figure.savefig(output, format="pdf", metadata={"CreationDate": None})
+        content = output.getvalue()
+    return {"filename": "patrol-brief-1km.pdf", "title": "Coarse patrol brief", "content": content}
+
+
+def _historical_zones(features, locate: bool):
+    from shapely.errors import ShapelyError
+    from shapely.geometry import shape
+
+    ranked = []
     for feature in features:
-        props = _object(_object(feature).get("properties"))
-        rank = props.get("priority")
-        if props.get("tier") == "High Risk" and type(rank) is int and 0 < rank <= 1_000_000_000:
-            selected.setdefault(rank, props)
-    exact = settings.privacy == "exact"
+        feature = _object(feature)
+        props = _object(feature.get("properties"))
+        if (rank := _number(props.get("mean_rank"), high=100)) is not None:
+            ranked.append((rank, props, feature.get("geometry")))
+    ranked.sort(key=lambda zone: zone[0], reverse=True)
+    for priority, (_rank, props, geometry) in enumerate(ranked, 1):
+        props = {key: props.get(key) for key in ("mean_rank", "area_ha", "nearest_road_distance_m")}
+        if locate and isinstance(geometry, dict):
+            try:
+                point = shape(geometry).centroid
+                if not point.is_empty:
+                    props.update(latitude=point.y, longitude=point.x)
+            except (ShapelyError, ValueError, TypeError, KeyError, AttributeError):
+                pass
+        yield priority, props
+
+
+def _patrol(root: Path, source, period, settings: Settings, workflow: str) -> Delivery:
+    forecast = workflow == "forecast"
+    path = PATROL if forecast else HISTORICAL_PATROL
+    data = _object(_optional(root, path, expected=_object(source.get("artifacts")).get(path)))
+    features = data.get("features")
+    title = _title("High Risk patrol digest" if forecast else "Relative susceptibility rank patrol digest", period)
+    context = _context(workflow, source)
+    button = _link(settings, period, workflow, "patrol" if forecast else "historical", "Open map")
+    if not isinstance(features, list):
+        return Delivery(_card(title, [_section("Saved patrol layer unavailable."), _section(FIELD_CHECK)], context, button))
+    if settings.privacy not in {"coarse", "rank_only"}:
+        raise ValueError("Slack privacy must use coarse or rank_only.")
     coarse = settings.privacy == "coarse"
-    if exact and not settings.allow_exact:
-        raise ValueError("Exact Slack coordinates require explicit authorization.")
+    selected = {}
+    if forecast:
+        for feature in features:
+            props = _object(_object(feature).get("properties"))
+            rank = props.get("priority")
+            if props.get("tier") == "High Risk" and type(rank) is int and 0 < rank <= 1_000_000_000:
+                selected.setdefault(rank, props)
+    else:
+        selected.update(_historical_zones(features, coarse))
     entries = [([(rank, selected[rank])], None) for rank in sorted(selected)]
     if coarse:
         from pyproj import Transformer
@@ -305,16 +392,14 @@ def _patrol(root: Path, source, period, settings: Settings) -> Delivery:
         entries = [(group, point) for point, group in cells.items()]
 
     rows, waypoints = [], []
-    geographical = coarse or exact
-    fmt = "{:>8}" + ("  {:>9}  {:>10}  {:>12}  {}" if geographical else "")
-    fields = ("Area (ha)", "Score", "Road band", "Exact coordinates" if exact else "1 km grid centre")
-    header = fmt.format("Priority", *(fields if geographical else ()))
-    for group, point in entries[:settings.top_n]:
+    fmt = "{:>8}" + ("  {:>9}  {:>10}  {:>12}  {}" if coarse else "")
+    fields = ("Area (ha)", "Score" if forecast else "Percentile", "Road band", "1 km grid centre")
+    header = fmt.format("Priority", *(fields if coarse else ()))
+    limit = settings.top_n if forecast else min(settings.top_n, 5)
+    for group, point in entries[:limit]:
         rank, props = group[0]
         fields = ()
-        if geographical:
-            if exact and (location := _location(props)) is not None:
-                point = tuple(map(str, location))
+        if coarse:
             if point:
                 waypoints.append(point)
             probability = _number(props.get("mean_probability"), high=1)
@@ -326,19 +411,24 @@ def _patrol(root: Path, source, period, settings: Settings) -> Delivery:
         count = f"  {len(group)} zones in this cell" if len(group) > 1 else ""
         rows.append(fmt.format(rank, *fields) + count)
     sections = [_section("```\n" + "\n".join([header, *rows[i:i + 15]]) + "\n```", "mrkdwn")
-                for i in range(0, len(rows), 15)] or [_section("No High Risk zones were recorded.")]
+                for i in range(0, len(rows), 15)] or [_section("No patrol zones were recorded.")]
     if coarse and entries:
         sections.append(_section("Each row shows a distinct grid cell. Areas are combined. Scores and road bands use the best-priority zone."))
     elif coarse and selected:
-        sections = [_section("No High Risk zones have a usable location.")]
-    if exact:
-        sections.insert(0, _section("Privacy warning. Exact locations are included in this Slack card and its exports."))
-    elif waypoints:
-        sections.append(_section("Coordinates and GPX/KML use 1 km grid centres. Scores are saved scenario estimates."))
-    if not _has_holdout(root, source):
+        sections = [_section("No patrol zones have a usable location.")]
+    if waypoints:
+        score_note = "Scores are saved scenario estimates." if forecast else "Scores are relative susceptibility percentiles."
+        sections.append(_section(f"Coordinates and GPX/KML use 1 km grid centres. {score_note}"))
+    if forecast and not _has_holdout(root, source):
         sections.append(_section(_UNVALIDATED))
-    return Delivery(_card(_title("High Risk patrol digest", period), sections, _context("forecast", source),
-                          _link(settings, period, "forecast", "patrol", "Open map")), _exports(waypoints, exact=exact))
+    sections.append(_section(FIELD_CHECK))
+    attachments = _exports(waypoints)
+    if waypoints:
+        try:
+            attachments.append(_patrol_brief(title, header, rows, _boundary(source)))
+        except (ImportError, OSError, RuntimeError, ValueError):
+            LOG.warning("Slack patrol brief could not be generated")
+    return Delivery(_card(title, sections, context, button), attachments)
 
 
 def render(job: Job, settings: Settings) -> Delivery:
@@ -346,6 +436,15 @@ def render(job: Job, settings: Settings) -> Delivery:
     workflow = payload["workflow"]
     if workflow not in ("historical", "forecast"):
         raise ValueError("Unsupported Slack workflow.")
+    if job.event == "started":
+        period = years(payload.get("period"))
+        sections = [f"Input  {INPUT_MODES.get(payload.get('mode'), 'Unavailable')}"]
+        if selected := dates(payload.get("dates")):
+            sections.append(f"{'Forecast period' if workflow == 'forecast' else 'Comparison dates'}  {selected[0]} to {selected[1]}")
+        if scale := _number(payload.get("scale_m"), low=1, high=10_000):
+            sections.append(f"Pixel size  {scale:g} m")
+        title = _title("Forecast started" if workflow == "forecast" else "Historical screening started", period)
+        return Delivery(_card(title, [_section("\n".join(sections))], _context(workflow, payload)))
     if job.event in EVENTS:
         stage = STAGES.get(payload.get("stage"), "Analysis")
         guidance = {
@@ -366,6 +465,8 @@ def render(job: Job, settings: Settings) -> Delivery:
         title = _title(EVENTS[job.event], period)
         reference = "Local log reference unavailable in preview." if payload.get("preview") else f"Local log reference  {job.run_id}"
         sections = [_section(f"Workflow  {workflow.title()}\nStage  {stage}\n{guidance[job.event]}\n{reference}")]
+        if workflow == "historical":
+            sections.append(_section(FIELD_CHECK))
         if workflow == "forecast" and not _has_holdout(root, source):
             sections.append(_section(_UNVALIDATED))
         return Delivery(_card(title, sections, _context(workflow, source or payload)))
@@ -376,8 +477,8 @@ def render(job: Job, settings: Settings) -> Delivery:
     if artifact == LIVE:
         _read(root, LIVE)
         source = _object(_read(root, "run_config.json"))
-        dates = _object(source.get("actual_comparison_dates"))
-        period = years([dates.get("first"), dates.get("second")])
+        comparison = _object(source.get("actual_comparison_dates"))
+        period = years([comparison.get("first"), comparison.get("second")])
         if not period:
             parameters = _object(source.get("parameters"))
             period = years([parameters.get("past_date"), parameters.get("current_date")])
@@ -387,8 +488,8 @@ def render(job: Job, settings: Settings) -> Delivery:
         source = _object(_read(root, artifact))
         period = years(source.get("inference") if artifact == FORECAST else
                        [source.get("start_year"), source.get("end_year")])
-    if job.event == "patrol" and artifact == FORECAST:
-        return _patrol(root, source, period, settings)
+    if job.event == "patrol" and artifact in (FORECAST, LIVE):
+        return _patrol(root, source, period, settings, workflow)
     if job.event == "finished":
         return _complete(root, payload, source, workflow, period, settings)
     raise ValueError("Unsupported Slack event.")

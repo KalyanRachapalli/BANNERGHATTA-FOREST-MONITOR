@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import shutil
 from contextlib import ExitStack
 from datetime import date
 from pathlib import Path
@@ -42,6 +43,7 @@ def screen_period(root: Path, output: Path, start, end):
         nonlocal stage
         stage = name
 
+    slack_notify.started(output, SLACK_ARCHIVE, mode="local", period=(start, end), scale=10)
     try:
         result = _screen_period(root, output, start, end, progress)
     except (Exception, KeyboardInterrupt) as exc:
@@ -100,11 +102,20 @@ def _screen_period(root: Path, output: Path, start, end, progress):
                            "geometry": transform_geom(src.crs, "EPSG:4326", geom)}, out, separators=(",", ":"))
                 polygon_count += 1
             out.write("]}")
+    # The saved-results viewer needs the study boundary alongside the
+    # comparison layers. Keep a copy inside this run so it can load the map
+    # without reaching back into the source archive.
+    archive_boundary = root / "aoi_boundaries.geojson"
+    if archive_boundary.is_file():
+        with atomic_path(output / "aoi_boundaries.geojson") as boundary_copy:
+            shutil.copyfile(archive_boundary, boundary_copy)
     manifest = json.loads((root / "download_manifest.json").read_text(encoding="utf-8"))
     result = {"start_year": first, "end_year": last, "season": "January-April",
               "provenance": manifest["provenance"], "conversion_ha": converted * .01,
               "conversion_km2": converted * .0001, "paired_land_cover_ha": observed * .01,
               "polygons": polygon_count, "label": "Dynamic World modal trees to modal built"}
+    if type(manifest.get("buffer_m")) is int:
+        result["analysis_buffer_m"] = manifest["buffer_m"]
     progress("publish")
     write_json(output / "period_summary.json", result)
     return result

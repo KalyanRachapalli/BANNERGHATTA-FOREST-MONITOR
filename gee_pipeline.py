@@ -10,11 +10,13 @@ import json
 import logging
 import math
 import time
+from concurrent.futures import ThreadPoolExecutor, as_completed
+from contextvars import copy_context
 from dataclasses import replace
 from datetime import date, timedelta
 from pathlib import Path
 from typing import Any
-from urllib.error import URLError
+from urllib.error import HTTPError, URLError
 from urllib.request import urlopen
 
 import geopandas as gpd
@@ -38,6 +40,7 @@ from config import (
     PipelineSettings,
 )
 from esz_boundary import validate_esz_geojson
+from performance import measure, observe, record_detail, timed
 from synthetic_data import BAND_DESCRIPTIONS, ArtifactBundle, artifact_bundle
 
 LOGGER = logging.getLogger(__name__)
@@ -130,6 +133,7 @@ class EarthEngineSetupError(RuntimeError):
     """Raised when Earth Engine credentials or project configuration are unavailable."""
 
 
+@timed("Earth Engine initialization")
 def initialise_earth_engine(project_id: str) -> Any:
     """Import and initialise Earth Engine with an actionable configuration error."""
     if not project_id:
@@ -138,14 +142,14 @@ def initialise_earth_engine(project_id: str) -> Any:
         )
     try:
         import ee  # type: ignore
-        LOGGER.info("Initializing Earth Engine project=%s (RPC timeout 120s, max retries 2)", project_id)
+        LOGGER.info("Initializing Earth Engine (RPC timeout 120s, max retries 2)")
+        ee.Initialize(project=project_id)
         ee.data.setDeadline(120_000)
         ee.data.setMaxRetries(2)
-        ee.Initialize(project=project_id)
         return ee
     except Exception as exc:  # EE emits several credential exception classes
         raise EarthEngineSetupError(
-            "Earth Engine initialization failed. Run `earthengine authenticate` and set a valid GEE_PROJECT_ID."
+            f"Earth Engine setup failed ({type(exc).__name__}): {exc}"
         ) from exc
 
 
@@ -165,6 +169,7 @@ def _scl_mask_function(ee: Any) -> Any:
     return mask
 
 
+@timed("WDPA boundary and AOI")
 def _load_boundaries(ee: Any, settings: PipelineSettings, bundle: ArtifactBundle) -> tuple[Any, Any, tuple[float, float, float, float]]:
     """Find the park and use an uploaded official ESZ or the 5 km proxy."""
     collection = ee.FeatureCollection("WCMC/WDPA/current/polygons").filter(ee.Filter.eq("ISO3", "IND"))
@@ -230,14 +235,18 @@ def _collection_for_window(ee: Any, geometry: Any, center: date, label: str) -> 
     widths = (31, 61, 91)
     composites, counts = [], []
     cloud_mask = _scl_mask_function(ee)
+    collections = []
     for width in widths:
         half = (width - 1) // 2
         start = center - timedelta(days=half); end = center + timedelta(days=width-half)
         collection = ee.ImageCollection("COPERNICUS/S2_SR_HARMONIZED").filterBounds(geometry).filterDate(start.isoformat(), end.isoformat()).filter(ee.Filter.lt("CLOUDY_PIXEL_PERCENTAGE", 15))
-        count_scenes = int(collection.size().getInfo())
+        collections.append(collection)
+    with measure(f"{label}: scene counts"):
+        scene_counts = ee.List([collection.size() for collection in collections]).getInfo()
+    for width, collection, count_scenes in zip(widths, collections, scene_counts, strict=True):
         LOGGER.info("Sentinel-2 images in %s %d-day window: %d", label, width, count_scenes)
         if count_scenes:
-            masked = collection.map(cloud_mask)
+            masked = collection.map(cloud_mask).select(["B4", "B8", "B11"])
             composites.append(masked.median().clip(geometry))
             counts.append(masked.select("B8").count().unmask(0, False).rename(f"obs_{width}").clip(geometry))
         else:
@@ -259,7 +268,8 @@ def _annual_composite(ee: Any, geometry: Any, year: int) -> tuple[Any, dict[str,
     start, end = f"{year}-01-01", f"{year}-05-01"  # Earth Engine end dates are exclusive.
     sr_collection = ee.ImageCollection("COPERNICUS/S2_SR_HARMONIZED").filterBounds(geometry).filterDate(start, end).filter(ee.Filter.lt("CLOUDY_PIXEL_PERCENTAGE", 15))
     toa_collection = ee.ImageCollection("COPERNICUS/S2_HARMONIZED").filterBounds(geometry).filterDate(start, end).filter(ee.Filter.lt("CLOUDY_PIXEL_PERCENTAGE", 15))
-    sr_count, toa_count = int(sr_collection.size().getInfo()), int(toa_collection.size().getInfo())
+    with measure("annual scene counts"):
+        sr_count, toa_count = ee.List([sr_collection.size(), toa_collection.size()]).getInfo()
     if toa_count == 0:
         raise ValueError(f"No Sentinel-2 TOA scenes for annual composite {year}.")
     sr_all = sr_collection.map(_scl_mask_function(ee)).median() if sr_count else ee.Image.constant([0, 0, 0, 0]).rename(["B4", "B8", "B11", "B12"]).updateMask(ee.Image.constant(0))
@@ -278,16 +288,19 @@ def _annual_composite(ee: Any, geometry: Any, year: int) -> tuple[Any, dict[str,
     # NASADEM is a static ancillary predictor shared by every temporal pair.
     elevation = ee.Image("NASA/NASADEM_HGT/001").select("elevation").rename("elevation_m")
     composite = sr.unmask(toa).addBands(elevation).addBands(fallback).addBands(sr_b12.unmask(toa_b12)).clip(geometry).toFloat()
-    counts = ee.Image.cat([
-        sr_valid.rename("sr_valid"),
-        toa_valid.And(sr_valid.Not()).rename("toa_fallback_valid"),
-    ]).reduceRegion(reducer=ee.Reducer.sum(), geometry=geometry, scale=20, maxPixels=1e10, tileScale=8).getInfo()
+    with measure("annual coverage reducer"):
+        counts = ee.Image.cat([
+            sr_valid.rename("sr_valid"),
+            toa_valid.And(sr_valid.Not()).rename("toa_fallback_valid"),
+        ]).reduceRegion(reducer=ee.Reducer.sum(), geometry=geometry, scale=20, maxPixels=1e10, tileScale=8).getInfo()
+    record_detail(kind="annual_coverage", year=year, sr_scenes=sr_count, toa_scenes=toa_count)
     coverage = {"year": year, "sr_scene_count": sr_count, "toa_scene_count": toa_count,
                 "sr_valid_pixels": int(counts.get("sr_valid") or 0),
                 "toa_fallback_pixels": int(counts.get("toa_fallback_valid") or 0)}
     return composite, coverage
 
 
+@timed("CHIRPS rainfall")
 def _rainfall_context(ee: Any, geometry: Any, bundle: ArtifactBundle) -> None:
     """Calculate CHIRPS six-month regional precipitation totals and write JSON."""
     chirps = ee.ImageCollection("UCSB-CHG/CHIRPS/DAILY")
@@ -303,6 +316,13 @@ def _rainfall_context(ee: Any, geometry: Any, bundle: ArtifactBundle) -> None:
 
 
 def _download_image(ee: Any, image: Any, region: Any, destination: Path, settings: PipelineSettings) -> None:
+    started = time.perf_counter()
+    name = f"{destination.parent.parent.name}/{destination.name}"
+    with observe(name):
+        _download_image_attempts(image, region, destination, settings, name, started)
+
+
+def _download_image_attempts(image, region, destination, settings, name, started):
     """Download one GeoTIFF atomically, retrying transient network failures."""
     destination = Path(destination)
     part_path = destination.with_name(destination.name + ".part")
@@ -318,30 +338,43 @@ def _download_image(ee: Any, image: Any, region: Any, destination: Path, setting
             if part_path.stat().st_size == 0:
                 raise OSError("Earth Engine returned an empty download.")
             part_path.replace(destination)
+            record_detail(kind="tile", tile=name, bytes=destination.stat().st_size,
+                          seconds=time.perf_counter() - started, retries=attempt)
             return
         except retryable as exc:
             part_path.unlink(missing_ok=True)
-            if attempt == 3:
-                raise RuntimeError(f"Earth Engine tile download failed after 4 attempts: {exc}") from exc
+            status = exc.code if isinstance(exc, HTTPError) else None
+            reason = f"HTTP {status}" if status is not None else type(exc).__name__
+            retry = status is None or status in (408, 429, 500, 502, 503, 504)
+            if attempt == 3 or not retry:
+                record_detail(kind="tile_failure", tile=name, seconds=time.perf_counter() - started,
+                              retries=attempt, reason=reason)
+                raise RuntimeError(f"Earth Engine tile {name} on earthengine.googleapis.com failed "
+                                   f"after {attempt + 1} attempt(s): {reason}") from None
             delay = 2 ** (attempt + 1)
-            LOGGER.warning("Tile download attempt %d/4 failed (%s); retrying in %d seconds.", attempt + 1, exc, delay)
+            LOGGER.warning("Tile %s attempt %d/4 failed (%s); retrying in %d seconds.",
+                           name, attempt + 1, reason, delay)
             time.sleep(delay)
         except Exception:
             part_path.unlink(missing_ok=True)
             raise
 
 
-def _export_tiled_stack(ee: Any, image: Any, bounds_wgs84: tuple[float, float, float, float], analytical: Any, bundle: ArtifactBundle, settings: PipelineSettings, band_descriptions: tuple[str, ...] = BAND_DESCRIPTIONS, reflectance_band_count: int = 6) -> None:
+@timed("tile export")
+def _export_tiled_stack(ee: Any, image: Any, bounds_wgs84: tuple[float, float, float, float], analytical: Any, bundle: ArtifactBundle, settings: PipelineSettings, band_descriptions: tuple[str, ...] = BAND_DESCRIPTIONS, reflectance_band_count: int = 6, *, analytical_utm=None) -> None:
     """Download manageable UTM tiles from EE, mosaic them locally, and set metadata."""
     transformer = Transformer.from_crs(DISPLAY_CRS, settings.target_crs, always_xy=True)
     reverse = Transformer.from_crs(settings.target_crs, DISPLAY_CRS, always_xy=True)
     west, south, east, north = bounds_wgs84
     minx, miny = transformer.transform(west, south)
     maxx, maxy = transformer.transform(east, north)
-    analytical_utm = gpd.GeoSeries([shape(analytical.getInfo())], crs=DISPLAY_CRS).to_crs(settings.target_crs).iloc[0]
+    if analytical_utm is None:
+        with measure("tile AOI lookup"):
+            analytical_utm = gpd.GeoSeries([shape(analytical.getInfo())], crs=DISPLAY_CRS).to_crs(settings.target_crs).iloc[0]
     tile_dir = bundle.directory / "ee_tiles"
     tile_dir.mkdir(parents=True, exist_ok=True)
     tiles: list[Path] = []
+    downloads = []
     for col, x in enumerate(np.arange(math.floor(minx / settings.tile_size_meters) * settings.tile_size_meters, maxx, settings.tile_size_meters)):
         for row, y in enumerate(np.arange(math.floor(miny / settings.tile_size_meters) * settings.tile_size_meters, maxy, settings.tile_size_meters)):
             tile_box = box(x, y, x + settings.tile_size_meters, y + settings.tile_size_meters)
@@ -364,11 +397,37 @@ def _export_tiled_stack(ee: Any, image: Any, bounds_wgs84: tuple[float, float, f
             # unmask's default sameFootprint=True can leave masked tile pixels
             # as an implicit -inf nodata on Earth Engine GeoTIFF downloads.
             tile_image = image.clip(tile_region).unmask(settings.nodata, False)
-            _download_image(ee, tile_image, tile_region, tile, settings)
-            _normalise_downloaded_tile(tile, settings.nodata)
             tiles.append(tile)
+            downloads.append((tile_image, tile_region, tile))
     if not tiles:
         raise RuntimeError("No export tiles were created for the requested analysis extent.")
+
+    def download(item):
+        tile_image, tile_region, tile = item
+        _download_image(ee, tile_image, tile_region, tile, settings)
+        _normalise_downloaded_tile(tile, settings.nodata)
+
+    if downloads:
+        workers = min(4, len(downloads))
+        with ThreadPoolExecutor(max_workers=workers, thread_name_prefix="gee-tile") as executor:
+            futures = [executor.submit(copy_context().run, download, item) for item in downloads]
+            try:
+                for future in as_completed(futures):
+                    future.result()
+            except BaseException:
+                for future in futures:
+                    future.cancel()
+                raise
+    record_detail(kind="mosaic", product=bundle.stack_path.name, tile_count=len(tiles),
+                  raw_bytes_per_tile=int((settings.tile_size_meters / settings.scale_meters) ** 2)
+                  * len(band_descriptions) * 4)
+    with measure("mosaicking"):
+        _mosaic_tiles(tiles, bundle, settings, band_descriptions)
+    with measure("raster export validation"):
+        _validate_export(bundle, settings, band_descriptions, reflectance_band_count, analytical_utm)
+
+
+def _mosaic_tiles(tiles, bundle, settings, band_descriptions):
     sources = [rasterio.open(tile) for tile in tiles]
     try:
         mosaic, transform = merge(sources, nodata=settings.nodata)
@@ -383,6 +442,9 @@ def _export_tiled_stack(ee: Any, image: Any, bounds_wgs84: tuple[float, float, f
     finally:
         for source in sources:
             source.close()
+
+
+def _validate_export(bundle, settings, band_descriptions, reflectance_band_count, analytical_utm):
     with rasterio.open(bundle.stack_path) as exported:
         band_counts: dict[str, int] = {}
         for index, description in enumerate(band_descriptions, start=1):
@@ -404,6 +466,7 @@ def _export_tiled_stack(ee: Any, image: Any, bounds_wgs84: tuple[float, float, f
                 temporary.write_text(json.dumps(health, indent=2), encoding="utf-8")
 
 
+@timed("OSM roads")
 def _fetch_roads(bundle: ArtifactBundle, bounds: tuple[float, float, float, float]) -> None:
     """Cache line roads from OSM, retaining an existing cache on API failure."""
     if bundle.roads_path.exists():
@@ -449,19 +512,24 @@ def submit_drive_export(ee: Any, image: Any, region: Any, settings: PipelineSett
     return task
 
 
-def refresh_hansen_reference(bundle: ArtifactBundle, settings: PipelineSettings) -> Path:
+def refresh_hansen_reference(bundle: ArtifactBundle, settings: PipelineSettings, *, ee: Any = None) -> Path:
     """Export a full-footprint binary 2023–24 Hansen reference sidecar.
 
     A constant-zero base is painted with observed loss pixels so masked regions
     in the Hansen loss-year band remain valid no-loss reference pixels.
     """
-    ee = initialise_earth_engine(settings.gee_project_id)
+    if ee is None:
+        ee = initialise_earth_engine(settings.gee_project_id)
     boundaries = gpd.read_file(bundle.boundaries_path)
     if boundaries.crs is None:
         raise ValueError("Boundary GeoJSON has no CRS; cannot refresh Hansen reference.")
-    candidates = boundaries.loc[boundaries["name"] == "analytical_buffer_5km"] if "name" in boundaries else boundaries
+    candidates = boundaries
+    if "name" in boundaries:
+        candidates = boundaries.loc[boundaries["name"] == "official_esz_boundary"]
+        if candidates.empty:
+            candidates = boundaries.loc[boundaries["name"] == "analytical_buffer_5km"]
     if candidates.empty:
-        raise ValueError("The analytical buffer geometry is missing from the boundary file.")
+        raise ValueError("The analysis geometry is missing from the boundary file.")
     geometry = candidates.to_crs(DISPLAY_CRS).geometry.union_all()
     region = ee.Geometry(mapping(geometry))
     loss_year = ee.Image("UMD/hansen/global_forest_change_2025_v1_13").select("lossyear")
@@ -486,13 +554,17 @@ def build_gee_bundle(directory: Path, settings: PipelineSettings | None = None, 
     bundle.directory.mkdir(parents=True, exist_ok=True)
     ee = initialise_earth_engine(settings.gee_project_id)
     _park, analytical, bounds = _load_boundaries(ee, settings, bundle)
+    boundary_frame = gpd.read_file(bundle.boundaries_path).to_crs(settings.target_crs)
+    analytical_utm = boundary_frame.geometry.iloc[1]
     past_date = past_date or date.fromisoformat(PAST_START)
     current_date = current_date or date.today()
     if same_season:
         try: current_date = current_date.replace(month=past_date.month, day=past_date.day)
         except ValueError: current_date = current_date.replace(month=2, day=28)
-    past, quality_past, _ = _collection_for_window(ee, analytical, past_date, f"baseline around {past_date}")
-    present, quality_present, _ = _collection_for_window(ee, analytical, current_date, f"comparison around {current_date}")
+    with measure("baseline composite"):
+        past, quality_past, _ = _collection_for_window(ee, analytical, past_date, f"baseline around {past_date}")
+    with measure("comparison composite"):
+        present, quality_present, _ = _collection_for_window(ee, analytical, current_date, f"comparison around {current_date}")
     # Let the download request reproject bands onto the target UTM grid. Median
     # composites no longer carry a reliable native projection for resample().
     slope = ee.Terrain.slope(ee.Image("NASA/NASADEM_HGT/001").select("elevation")).clip(analytical).unmask(settings.nodata)
@@ -521,33 +593,40 @@ def build_gee_bundle(directory: Path, settings: PipelineSettings | None = None, 
     stack = stack.addBands(slope.rename("slope_deg")).addBands(pre2023.rename("pre2023_loss"))
     if settings.use_drive_export:
         submit_drive_export(ee, stack, analytical, settings)
-    _export_tiled_stack(ee, stack, bounds, analytical, bundle, settings)
+    with measure("historical imagery"):
+        _export_tiled_stack(ee, stack, bounds, analytical, bundle, settings, analytical_utm=analytical_utm)
     # Keep the independent 2023–2024 Hansen layer separate from the eight-band
     # compatibility stack. It is an external benchmark, not a local truth label.
     try:
-        refresh_hansen_reference(bundle, settings)
+        with measure("Hansen export"):
+            refresh_hansen_reference(bundle, settings, ee=ee)
     except Exception as exc:  # noqa: BLE001 - Earth Engine SDK failures vary by operation
         LOGGER.warning("Could not export separate Hansen 2023–2024 benchmark: %s", exc)
     quality = quality_past.rename(["observations_first", "low_coverage_first", "window_days_first"]).addBands(
         quality_present.rename(["observations_second", "low_coverage_second", "window_days_second"])
     ).unmask(0, False)
     quality_bundle = replace(bundle, directory=bundle.directory / "data_quality_export", stack_path=bundle.quality_path)
-    _export_tiled_stack(ee, quality, bounds, analytical, quality_bundle, settings,
-                        band_descriptions=("observations_first", "low_coverage_first", "window_days_first", "observations_second", "low_coverage_second", "window_days_second"), reflectance_band_count=0)
+    with measure("coverage raster"):
+        _export_tiled_stack(ee, quality, bounds, analytical, quality_bundle, settings,
+                            band_descriptions=("observations_first", "low_coverage_first", "window_days_first", "observations_second", "low_coverage_second", "window_days_second"),
+                            reflectance_band_count=0, analytical_utm=analytical_utm)
     # Annual series are separate sidecars so the downstream eight-band artifact
     # contract stays byte-for-byte compatible in band count and descriptions.
     annual_coverage: dict[str, Any] = {"years": {}}
     annual_descriptions = ("b4", "b8", "b11", "elevation_m", "toa_fallback", "b12")
     for year in range(TEMPORAL_START_YEAR, TEMPORAL_END_YEAR + 1):
-        annual_image, coverage = _annual_composite(ee, analytical, year)
+        with measure(f"annual {year} composite and coverage"):
+            annual_image, coverage = _annual_composite(ee, analytical, year)
         # Keep tile caches isolated by year but place each completed raster at
         # annual_composites/annual_YYYY.tif, the shared temporal evaluator path.
         year_dir = bundle.annual_directory / str(year)
         year_dir.mkdir(parents=True, exist_ok=True)
         year_bundle = replace(bundle, directory=year_dir,
                               stack_path=bundle.annual_directory / f"annual_{year}.tif")
-        _export_tiled_stack(ee, annual_image, bounds, analytical, year_bundle, settings,
-                            band_descriptions=annual_descriptions, reflectance_band_count=3)
+        with measure(f"annual {year} imagery"):
+            _export_tiled_stack(ee, annual_image, bounds, analytical, year_bundle, settings,
+                                band_descriptions=annual_descriptions, reflectance_band_count=3,
+                                analytical_utm=analytical_utm)
         annual_coverage["years"][str(year)] = coverage
         LOGGER.info("Annual %d SR pixels=%d; TOA fallback pixels=%d (SR scenes=%d, TOA scenes=%d).",
                     year, coverage["sr_valid_pixels"], coverage["toa_fallback_pixels"], coverage["sr_scene_count"], coverage["toa_scene_count"])

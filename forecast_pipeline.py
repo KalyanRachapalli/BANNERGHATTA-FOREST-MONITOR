@@ -7,6 +7,7 @@ import hashlib
 import json
 import logging
 import os
+import shutil
 from dataclasses import asdict
 from pathlib import Path
 from time import perf_counter
@@ -29,11 +30,13 @@ from forecast_data import (
     BAND_TOA,
     BUILT_PROB_BAND,
     NODATA,
+    PAIR_YEARS,
     SCHEMA,
     YEARS,
     acquire_live_inputs,
     annual_path,
     generate_demo,
+    local_forecast_years,
     validate_inputs,
     write_json,
 )
@@ -60,6 +63,7 @@ from forecast_features import (
     thin_sample,
 )
 from forecast_model import (
+    CANDIDATES,
     SEED,
     WIDE_CANDIDATES,
     AveragedClassifier,
@@ -93,6 +97,12 @@ MAIN = "multi_horizon_rf"
 THREE = "three_year_only_rf"
 ENSEMBLE = "rf_hgb_ensemble"
 MANIFEST = "forecast_manifest.json"
+BOUNDARY_FILE = "aoi_boundaries.geojson"
+PAIRED = "paired_snapshot_rf"
+PAIRED_FEATURES = ("d_edge", "d_built", "d_boundary", "slope", "elevation", "aspect_sin", "aspect_cos",
+                   "ndvi", "nbr", "bsi", "rain_anomaly")
+PAIRED_NOTE = ("Three-year probabilities are scenario estimates from a five-year satellite-derived transition. "
+               "The conversion assumes a constant annual change rate. Verify on the ground before action.")
 
 
 def _write_csv(path, rows):
@@ -101,6 +111,14 @@ def _write_csv(path, rows):
         writer = csv.DictWriter(stream, fieldnames=fields)
         writer.writeheader()
         writer.writerows(rows)
+
+
+def _save_export_boundary(inputs, output):
+    source = inputs / BOUNDARY_FILE
+    destination = output / BOUNDARY_FILE
+    if source.resolve() != destination.resolve():
+        with atomic_path(destination) as temporary:
+            shutil.copyfile(source, temporary)
 
 
 @timed("train_samples")
@@ -270,15 +288,18 @@ def _zones(profile, pixels, probability, percentile, uncertainty, geometry, road
 
 
 @timed("raster_writing")
-def _write_raster(path, profile, bands, descriptions, provenance, cache_key):
+def _write_raster(path, profile, bands, descriptions, provenance, cache_key, base_year=2026, *,
+                  observed_end=None, disclaimer=DISCLAIMER):
     profile = dict(profile, count=len(bands), dtype="float32", nodata=NODATA, compress="deflate",
                    tiled=True, blockxsize=128, blockysize=128, predictor=3)
     with atomic_path(path) as temporary, rasterio.open(temporary, "w", **profile) as target:
         for index, (array, label) in enumerate(zip(bands, descriptions, strict=True), 1):
             target.write(array.astype("float32", copy=False), index)
             target.set_band_description(index, label)
-        target.update_tags(FORECAST_SCHEMA=SCHEMA, DATA_PROVENANCE=provenance, BASELINE="2026", ENDPOINT="2029",
-                           CACHE_KEY=cache_key, DISCLAIMER=DISCLAIMER)
+        target.update_tags(FORECAST_SCHEMA=SCHEMA, DATA_PROVENANCE=provenance, BASELINE=str(base_year), ENDPOINT=str(base_year + 3),
+                           CACHE_KEY=cache_key, DISCLAIMER=disclaimer)
+        if observed_end is not None:
+            target.update_tags(OBSERVED_ENDPOINT=str(observed_end))
 
 
 def _three_year_area_rate(counts):
@@ -315,14 +336,138 @@ def _validate_options(sample_target, spacing, neg_ratio, built_prob_threshold, e
         raise ValueError("Use --n-jobs -1 for automatic selection, or a positive number.")
 
 
+def run_paired_forecast(inputs: Path, output: Path, *, base_year=2026, sample_target=5000, spacing=30.,
+                        n_jobs=-1, select_trees=None, fast=False, neg_ratio=1, patrol_roads=None,
+                        built_prob_threshold=None, publish_manifest=True):
+    """Fit one observed five-year transition, then project a three-year scenario."""
+    if base_year not in PAIR_YEARS:
+        raise ValueError("A two-snapshot archive supports forecast base years 2021 and 2026.")
+    if (output / MANIFEST).exists():
+        raise ValueError(f"Forecast output already exists at {output}. Choose a new output folder.")
+    _validate_options(sample_target, spacing, neg_ratio, built_prob_threshold, 1., select_trees, 1., fast, n_jobs, None)
+    first, last = PAIR_YEARS
+    with measure("validation"):
+        source, profile, inside, geometry, official, health = validate_inputs(inputs, years=PAIR_YEARS)
+    provenance = source["provenance"]
+    columns = [FEATURES.index(name) for name in PAIRED_FEATURES]
+
+    with measure("train_samples"):
+        x, xy, pixels, _, _ = anchor_predictors(inputs, first, profile, inside, geometry, spatial_only=True)
+        observed, labels, _ = labeled_outcomes(inputs, last, pixels, built_prob_threshold=built_prob_threshold)
+        y = labels[observed]
+        limit = min(sample_target, 600) if fast else sample_target
+        chosen = thin_sample(y, xy[observed], limit, spacing, SEED, neg_ratio=neg_ratio)
+        if not len(chosen):
+            raise ValueError("2021–2026 needs observed examples of both conversion and continued forest eligibility.")
+        selected = np.flatnonzero(observed)[chosen]
+        sampled = labels[selected]
+        population_counts = np.bincount(y, minlength=2)
+        sample_counts = np.bincount(sampled, minlength=2)
+        weights = (population_counts / sample_counts)[sampled]
+        fit_x = x[selected][:, columns]
+        del xy, y, selected, chosen
+    params = dict(CANDIDATES[0])
+    params["n_estimators"] = min(select_trees or 75, 100) if fast else select_trees or params["n_estimators"]
+    workers = min(2, joblib.cpu_count()) if n_jobs == -1 else min(n_jobs, joblib.cpu_count())
+    with measure("forest_fit"):
+        model = forest(params, n_jobs=workers).fit(fit_x, sampled, sample_weight=weights)
+
+    retrospective = base_year == first
+    comparison = [first, last] if retrospective else None
+    with measure("forecast_inference"):
+        if not retrospective:
+            del x, observed, labels
+            x, _, pixels, _, _ = anchor_predictors(inputs, base_year, profile, inside, geometry, spatial_only=True)
+        else:
+            # Display actual five-year Dynamic World labels, independently of an optional training threshold.
+            observed, labels, _ = labeled_outcomes(inputs, last, pixels)
+        if not len(x):
+            raise ValueError(f"The {base_year} composite contains no eligible standing forest.")
+        five_year_probability, spread = predict(model, x, columns=columns, variance=True, moment_jobs=workers)
+        del x
+        probability = 1 - (1 - np.clip(five_year_probability, 0, 1)) ** (3 / (last - first))
+        percentile = (rankdata(probability, method="average") - .5) / len(probability) * 100
+
+    if patrol_roads is None and (inputs / "osm_roads.geojson").is_file():
+        patrol_roads = inputs / "osm_roads.geojson"
+    input_files = [inputs / "download_manifest.json", inputs / "aoi_boundaries.geojson",
+                   *(annual_path(inputs, year) for year in PAIR_YEARS)]
+    if patrol_roads:
+        input_files.append(patrol_roads)
+    execution = {"forecast_model": PAIRED, "fast": fast, "n_jobs": workers, "retrospective": retrospective,
+                 "training_label_rule": {"threshold": built_prob_threshold},
+                 "probability_method": "constant_annual_hazard", "temporal_validation": "unavailable"}
+    config = {"schema": SCHEMA, "provenance": provenance, "train": [PAIR_YEARS], "test": [],
+              "inference": [base_year, base_year + 3], "observed_comparison": comparison, "seed": SEED,
+              "feature_names": PAIRED_FEATURES, "selected_parameters": params, "sample_target_per_cohort": limit,
+              "min_spacing_m": spacing, "official_esz_mask_applied": official, "execution": execution,
+              "input_hashes": {str(path.resolve()): _sha256(path) for path in input_files},
+              "versions": {"scikit_learn": sklearn.__version__, "numpy": np.__version__}}
+    config["cache_key"] = key = hashlib.sha256(json.dumps(config, sort_keys=True).encode()).hexdigest()
+    model_dir = output / "model"
+    model_dir.mkdir(parents=True, exist_ok=True)
+    note = PAIRED_NOTE
+    if retrospective:
+        note += " The 2021–2024 reconstruction was fitted with 2026 observations. It has no independent 2024 validation."
+    report = {**config, "cohorts": [], "pooled": {}, "feature_periods": {
+                  str(year): {name: entry for name, entry in feature_dates(year).items() if name in PAIRED_FEATURES}
+                  for year in {first, base_year}},
+              "training_cohorts": [{"anchor": first, "endpoint": last, "horizon": last - first,
+                                    "observed": int(population_counts.sum()), "positives": int(population_counts[1]),
+                                    "sampled": int(sample_counts.sum()), "sampled_positives": int(sample_counts[1])}],
+              "driver_importance": dict(zip(PAIRED_FEATURES, map(float, model.feature_importances_), strict=True))}
+    write_json(model_dir / "forecast_evaluation.json", report)
+    write_json(model_dir / "forecast_model_metadata.json", config)
+    with atomic_path(model_dir / "forecast_rf.joblib") as temporary:
+        joblib.dump({"estimator": model, "metadata": config}, temporary, compress=3)
+
+    def raster(values):
+        grid = np.full((profile["height"], profile["width"]), NODATA, dtype="float32")
+        grid[pixels] = values
+        return grid
+
+    _write_raster(output / f"forecast_3yr_{base_year}_{base_year + 3}.tif", profile,
+                  (raster(probability), raster(percentile)),
+                  ("scenario_conversion_probability", "forecast_risk_percentile"), provenance, key, base_year,
+                  disclaimer=note)
+    _write_raster(output / "forecast_3yr_uncertainty.tif", profile, (raster(spread),),
+                  ("five_year_tree_probability_variance",), provenance, key, base_year, disclaimer=note)
+    if comparison:
+        _write_raster(output / "forecast_observed_change.tif", profile,
+                      (raster(np.where(observed, labels, NODATA)),), ("observed_2021_to_2026_forest_to_built",),
+                      provenance, key, base_year, observed_end=last, disclaimer=note)
+    zones = _zones(profile, pixels, probability, percentile, spread, geometry, patrol_roads, provenance)
+    if not zones.empty:
+        zones["disclaimer"] = note
+    with atomic_path(output / "forecast_patrol_zones.geojson") as temporary:
+        zones.to_file(temporary, driver="GeoJSON", index=False)
+    stats = {"execution": execution, "standing_forest_ha": len(probability) * .01,
+             "high_risk_ha": float((percentile >= 90).sum() * .01),
+             "high_priority_zones": int((zones["tier"] == "High Risk").sum()) if not zones.empty else 0,
+             "average_tree_agreement": float(np.mean(1 - 2 * np.sqrt(spread)))}
+    _save_export_boundary(inputs, output)
+    manifest = {**config, "input_sources": source, "annual_health": health, "stats": stats, "disclaimer": note,
+                "artifacts": {path.relative_to(output).as_posix(): _sha256(path)
+                              for path in sorted(output.rglob("*")) if path.is_file()
+                              and (path.parent == model_dir or path.name.startswith("forecast_")
+                                   and path.suffix in {".tif", ".geojson"} or path == output / BOUNDARY_FILE)}}
+    if publish_manifest:
+        write_json(output / MANIFEST, manifest)
+    return report, manifest
+
+
 def run_forecast(inputs: Path, output: Path, *, sample_target=5000, spacing=30., road_history=None,
                  patrol_roads=None, n_jobs=-1, select_trees=None, select_fraction=1., fast=False,
                  skip_benchmarks=False, skip_block_sensitivity=False, eval_negative_fraction=1.,
                  persistence=False, built_prob_threshold=None, extra_features=False, neg_ratio=1, ensemble=False,
                  refit_final=False, halving=False, ablation_trees=None, skip_ablations=False,
                  temporal_study=False, cross_cohort_spacing=False, wide_search=False, tuned_hgb=False,
-                 calibration_study=False, feature_study=False, toa_study=False, label_study=False, _publish_manifest=True):
+                 calibration_study=False, feature_study=False, toa_study=False, label_study=False, base_year=2026, _publish_manifest=True):
     """Read local forecast inputs and write a completion manifest last."""
+    if base_year not in range(2021, 2027):
+        raise ValueError("Choose a forecast base from 2021 through 2026. Training uses outcomes through April 2021.")
+    if refit_final and base_year != 2026:
+        raise ValueError("The refit through 2026 requires a 2026 forecast base.")
     _validate_options(sample_target, spacing, neg_ratio, built_prob_threshold, eval_negative_fraction,
                       select_trees, select_fraction, fast, n_jobs, ablation_trees)
     if fast:
@@ -355,9 +500,9 @@ def run_forecast(inputs: Path, output: Path, *, sample_target=5000, spacing=30.,
     with measure("validation"):
         source, profile, inside, geometry, official, health = validate_inputs(inputs)
         provenance = source["provenance"]
-        roads = read_roads(road_history, require_refit=refit_final)
+        roads = read_roads(road_history, require_refit=refit_final, base_year=base_year)
         if patrol_roads is None and roads:
-            patrol_roads = roads[2026][1]
+            patrol_roads = roads[base_year][1]
         if patrol_roads is None and (inputs / "osm_roads.geojson").is_file():
             patrol_roads = inputs / "osm_roads.geojson"
         names = (*FEATURES, *(("d_road",) if roads else ()), *(EXTRA_FEATURES if extra_features else ()))
@@ -494,7 +639,7 @@ def run_forecast(inputs: Path, output: Path, *, sample_target=5000, spacing=30.,
     input_hashes = {str(file.resolve()): _sha256(file) for file in set(input_files)}
     training_digest = _sample_digest(training)
     versions = {"scikit_learn": sklearn.__version__, "numpy": np.__version__}
-    config = {"schema": SCHEMA, "provenance": provenance, "train": TRAIN, "test": TEST, "inference": [2026, 2029],
+    config = {"schema": SCHEMA, "provenance": provenance, "train": TRAIN, "test": TEST, "inference": [base_year, base_year + 3],
               "seed": SEED, "sample_target_per_cohort": sample_target, "min_spacing_m": spacing, "feature_names": names,
               "selected_parameters": params, "three_year_only_parameters": three_params,
               "block_size_m": block_size, "buffer_gap_m": block_size / 2,
@@ -508,7 +653,7 @@ def run_forecast(inputs: Path, output: Path, *, sample_target=5000, spacing=30.,
     cache_key = hashlib.sha256(json.dumps(key_inputs, sort_keys=True).encode()).hexdigest()
     config["cache_key"] = cache_key
     primary = models[MAIN][0]
-    dates["2026"] = feature_dates(2026, roads[2026][0] if roads else None, extra_features=extra_features)
+    dates[str(base_year)] = feature_dates(base_year, roads[base_year][0] if roads else None, extra_features=extra_features)
     report = {**config, "execution": dict(execution), "calibration": {key: asdict(value) for key, value in calibrators.items()},
               "target": "Dynamic World standing trees at anchor to observed built class at endpoint",
               "metrics_scope": ("Full observed endpoint area per cohort." if eval_negative_fraction == 1 else
@@ -578,10 +723,10 @@ def run_forecast(inputs: Path, output: Path, *, sample_target=5000, spacing=30.,
                 execution["refit"] = refit_metadata
                 estimator_metadata["refit"] = refit_metadata
         with measure("forecast_inference"):
-            x, _, pixels, _, _ = anchor_predictors(inputs, 2026, profile, inside, geometry, roads.get(2026),
+            x, _, pixels, _, _ = anchor_predictors(inputs, base_year, profile, inside, geometry, roads.get(base_year),
                                                    extra_features=extra_features)
             if not len(x):
-                raise ValueError("The 2026 composite contains no eligible standing forest.")
+                raise ValueError(f"The {base_year} composite contains no eligible standing forest.")
             x[:, FEATURES.index("horizon_years")] = 3
             raw, spread = predict(primary, x, variance=True, moment_jobs=workers)
             probability = forecast_calibration.apply(raw)
@@ -597,20 +742,27 @@ def run_forecast(inputs: Path, output: Path, *, sample_target=5000, spacing=30.,
         grid[pixels] = values
         return grid
 
-    _write_raster(output / "forecast_3yr_2026_2029.tif", profile, (raster(probability), raster(percentile)),
-                  ("calibrated_conversion_probability", "forecast_risk_percentile"), provenance, cache_key)
+    _write_raster(output / f"forecast_3yr_{base_year}_{base_year + 3}.tif", profile, (raster(probability), raster(percentile)),
+                  ("calibrated_conversion_probability", "forecast_risk_percentile"), provenance, cache_key, base_year)
     _write_raster(output / "forecast_3yr_uncertainty.tif", profile, (raster(spread),),
-                  ("tree_probability_variance",), provenance, cache_key)
+                  ("tree_probability_variance",), provenance, cache_key, base_year)
+    if base_year + 3 in YEARS:
+        observed, labels, _ = labeled_outcomes(inputs, base_year + 3, pixels)
+        _write_raster(output / "forecast_observed_change.tif", profile,
+                      (raster(np.where(observed, labels, NODATA)),), ("observed_forest_to_built",),
+                      provenance, cache_key, base_year)
     zones = _zones(profile, pixels, probability, percentile, spread, geometry, patrol_roads, provenance)
     with measure("zone_serialization"), atomic_path(output / "forecast_patrol_zones.geojson") as temporary:
         zones.to_file(temporary, driver="GeoJSON", index=False)
     stats = {"execution": execution, "standing_forest_ha": len(probability) * .01, "high_risk_ha": float((percentile >= 90).sum() * .01),
              "high_priority_zones": int((zones["tier"] == "High Risk").sum()) if not zones.empty else 0,
              "average_tree_agreement": float(np.mean(1 - 2 * np.sqrt(spread)))}
+    _save_export_boundary(inputs, output)
     manifest = {**config, "input_sources": source, "annual_health": health, "stats": stats, "disclaimer": DISCLAIMER,
                 "artifacts": {str(path.relative_to(output)): _sha256(path)
                               for path in sorted(output.rglob("*")) if path.is_file()
-                              and (path.parent == model_dir or path.name.startswith("forecast_") and path.suffix in {".tif", ".geojson"})}}
+                              and (path.parent == model_dir or path.name.startswith("forecast_") and path.suffix in {".tif", ".geojson"}
+                                   or path == output / BOUNDARY_FILE)}}
     if _publish_manifest:
         write_json(output / MANIFEST, manifest)
     return report, manifest
@@ -618,7 +770,12 @@ def run_forecast(inputs: Path, output: Path, *, sample_target=5000, spacing=30.,
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--mode", choices=("live", "precomputed", "synthetic"), required=True)
+    parser.add_argument("--mode", choices=("live", "precomputed", "synthetic", "local"), required=True)
+    parser.add_argument("--data-dir", type=Path, default=Path("data/bannerghatta_local"))
+    parser.add_argument("--screen", action="store_true", help="Compare local seasons, defaulting to 2021 and 2026.")
+    parser.add_argument("--screen-start-date", help="Start year or ISO date for annual local screening.")
+    parser.add_argument("--screen-end-date", help="End year or ISO date for annual local screening.")
+    parser.add_argument("--forecast-base-year", type=int, default=2026, choices=range(2021, 2027))
     parser.add_argument("--inputs", type=Path, help="Forecast input bundle, required in precomputed mode.")
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--samples", type=int, default=5000)
@@ -668,9 +825,36 @@ def main():
                           args.ablation_trees)
     except ValueError as exc:
         parser.error(str(exc))
-    inputs = args.inputs or args.output / "inputs"
+    inputs = args.data_dir if args.mode == "local" else args.inputs or args.output / "inputs"
+    if args.screen or args.screen_start_date or args.screen_end_date:
+        if args.mode != "local":
+            parser.error("Historical screening requires --mode local.")
+        from local_screening import screen_period
+        try:
+            result = screen_period(inputs, args.output, args.screen_start_date or PAIR_YEARS[0],
+                                   args.screen_end_date or PAIR_YEARS[1])
+        except (OSError, ValueError) as exc:
+            parser.error(str(exc))
+        print(f"{result['start_year']} to {result['end_year']}: {result['conversion_ha']:.2f} ha forest to built. Results: {args.output}")
+        return 0
+    paired = False
+    if args.mode == "local":
+        try:
+            local_years = local_forecast_years(inputs)
+        except (ValueError, OSError) as exc:
+            parser.error(str(exc))
+        if not local_years:
+            parser.error("Download 2021 and 2026 for the two-snapshot scenario, or all 2016–2026 for temporal evaluation.")
+        paired = local_years == PAIR_YEARS
+        if paired and (args.road_history or args.refit_final or args.ensemble or args.temporal_cv or args.extra_features
+                       or args.halving or args.wide_search or args.tuned_hgb or args.calibration_study
+                       or args.feature_study or args.toa_study or args.label_study or args.persistent_labels
+                       or args.cross_cohort_spacing or args.eval_negative_fraction != 1 or args.select_fraction != 1):
+            parser.error("Research options require the full annual archive. The paired mode fits one Random Forest.")
     roads = args.road_history
     recorder = StageRecorder()
+    slack_notify.started(args.output, SLACK_FORECAST, mode=args.mode,
+                         period=(args.forecast_base_year, args.forecast_base_year + 3), scale=10)
     token = _active.set(recorder)
     try:
         with measure("other"):
@@ -682,32 +866,42 @@ def main():
                 elif args.mode == "synthetic":
                     generate_demo(inputs, include_built_probability=args.built_prob_threshold is not None or args.label_study, include_band_toa=args.toa_study)
                     roads = roads or inputs / "demo_road_history.json"
-            report, manifest = run_forecast(inputs, args.output, sample_target=args.samples, spacing=args.spacing_m,
-                                            road_history=roads, patrol_roads=args.patrol_roads, n_jobs=args.n_jobs,
-                                            select_trees=args.select_trees, select_fraction=args.select_fraction,
-                                            fast=args.fast, skip_benchmarks=args.skip_benchmarks,
-                                            skip_block_sensitivity=args.skip_block_sensitivity,
-                                            eval_negative_fraction=args.eval_negative_fraction,
-                                            persistence=args.persistent_labels, built_prob_threshold=args.built_prob_threshold,
-                                            extra_features=args.extra_features, neg_ratio=args.neg_ratio, ensemble=args.ensemble, refit_final=args.refit_final, halving=args.halving,
-                                            ablation_trees=args.ablation_trees, skip_ablations=args.skip_ablations,
-                                            temporal_study=args.temporal_cv, cross_cohort_spacing=args.cross_cohort_spacing, wide_search=args.wide_search,
-                                            tuned_hgb=args.tuned_hgb, calibration_study=args.calibration_study,
-                                            feature_study=args.feature_study, toa_study=args.toa_study,
-                                            label_study=args.label_study, _publish_manifest=False)
+            if paired:
+                report, manifest = run_paired_forecast(
+                    inputs, args.output, base_year=args.forecast_base_year, sample_target=args.samples,
+                    spacing=args.spacing_m, n_jobs=args.n_jobs, select_trees=args.select_trees, fast=args.fast,
+                    neg_ratio=args.neg_ratio, patrol_roads=args.patrol_roads,
+                    built_prob_threshold=args.built_prob_threshold, publish_manifest=False,
+                )
+            else:
+                report, manifest = run_forecast(inputs, args.output, sample_target=args.samples, spacing=args.spacing_m,
+                                                road_history=roads, patrol_roads=args.patrol_roads, n_jobs=args.n_jobs,
+                                                select_trees=args.select_trees, select_fraction=args.select_fraction,
+                                                fast=args.fast, skip_benchmarks=args.skip_benchmarks,
+                                                skip_block_sensitivity=args.skip_block_sensitivity,
+                                                eval_negative_fraction=args.eval_negative_fraction,
+                                                persistence=args.persistent_labels, built_prob_threshold=args.built_prob_threshold,
+                                                extra_features=args.extra_features, neg_ratio=args.neg_ratio, ensemble=args.ensemble, refit_final=args.refit_final, halving=args.halving,
+                                                ablation_trees=args.ablation_trees, skip_ablations=args.skip_ablations,
+                                                temporal_study=args.temporal_cv, cross_cohort_spacing=args.cross_cohort_spacing, wide_search=args.wide_search,
+                                                tuned_hgb=args.tuned_hgb, calibration_study=args.calibration_study,
+                                                feature_study=args.feature_study, toa_study=args.toa_study,
+                                                label_study=args.label_study, base_year=args.forecast_base_year, _publish_manifest=False)
         recorder.write(args.output)
         with measure("publish"):
             write_json(args.output / MANIFEST, manifest)
     except (Exception, KeyboardInterrupt) as exc:
         slack_notify.failed(args.output, SLACK_FORECAST, recorder.failure_stage(exc),
                             event="cancelled" if isinstance(exc, KeyboardInterrupt) else "failed",
-                            period=(2026, 2029), synthetic=args.mode == "synthetic")
+                            period=(args.forecast_base_year, args.forecast_base_year + 3), synthetic=args.mode == "synthetic")
         if isinstance(exc, (EarthEngineSetupError, OSError, ValueError)):
             parser.error(str(exc))
         raise
     finally:
         _active.reset(token)
-    print(f"[{manifest['provenance']}] 2026–2029 forecast: {args.output.resolve()}")
+    print(f"[{manifest['provenance']}] {args.forecast_base_year}–{args.forecast_base_year + 3} forecast: {args.output.resolve()}")
+    if paired:
+        print(manifest["disclaimer"])
     for row in report["cohorts"]:
         print(f"[{manifest['provenance']}] {row['cohort']} {json.dumps(_metrics_row(row['cohort'], MAIN, row['models'][MAIN], True))}")
     print(f"Forecast manifest: {(args.output / MANIFEST).resolve()}")

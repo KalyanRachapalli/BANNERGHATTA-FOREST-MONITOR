@@ -7,7 +7,7 @@ from pathlib import Path
 from typing import Any
 
 from config import PipelineSettings
-from performance import StageRecorder, _active
+from performance import StageRecorder
 from slack_integration import notify as slack_notify
 from slack_integration.messages import LIVE as SLACK_LIVE
 
@@ -52,12 +52,31 @@ class RunArtifacts:
     run_manifest_path: Path
 
 
+def screening_dates(first: str, second: str, *, selected_second: str | None = None,
+                    same_season: bool = False) -> tuple[date, date]:
+    """Validate selected dates and return the dates used for screening."""
+    past, current = date.fromisoformat(first), date.fromisoformat(second)
+    selected = date.fromisoformat(selected_second) if selected_second is not None else current
+    if selected <= past or current <= past:
+        raise ValueError("Choose a second screening date later than the first.")
+    if same_season:
+        try:
+            current = current.replace(month=past.month, day=past.day)
+        except ValueError:
+            current = current.replace(month=2, day=28)
+        if current <= past:
+            raise ValueError("Match seasons must produce a second screening date later than the first. "
+                             "Turn off Match seasons to compare dates in the same year.")
+    return past, current
+
+
 def _execute_pipeline(settings: RunSettings) -> RunArtifacts:
     """Execute ingestion → screening → model → metadata and return artifacts."""
+    past, current = screening_dates(settings.past_date, settings.current_date,
+                                    selected_second=settings.selected_current_date,
+                                    same_season=settings.same_season)
     output = Path(settings.output_directory).expanduser().resolve()
     output.mkdir(parents=True, exist_ok=True)
-    past = date.fromisoformat(settings.past_date)
-    current = date.fromisoformat(settings.current_date)
     bundle = load_inputs(settings.mode, output, settings.pipeline, past, current,
                          same_season=settings.same_season,
                          precomputed_directory=settings.precomputed_directory,
@@ -72,7 +91,7 @@ def _execute_pipeline(settings: RunSettings) -> RunArtifacts:
                             settings.past_date, settings.high_threshold)
     params = {
         "mode": settings.mode, "synthetic": settings.mode == "synthetic",
-        "past_date": settings.past_date, "current_date": settings.current_date,
+        "past_date": past.isoformat(), "current_date": current.isoformat(),
         "selected_current_date": settings.selected_current_date or settings.current_date,
         "same_season": settings.same_season, "dndvi": settings.dndvi, "dndbi": settings.dndbi,
         "robust_mad": settings.robust_mad,
@@ -88,21 +107,20 @@ def _execute_pipeline(settings: RunSettings) -> RunArtifacts:
 
 def run_pipeline(settings: RunSettings, progress=None) -> RunArtifacts:
     """Execute with stage timing even when a stage raises an exception."""
+    past, current = screening_dates(settings.past_date, settings.current_date,
+                                    selected_second=settings.selected_current_date, same_season=settings.same_season)
+    period = (past.isoformat(), current.isoformat())
     recorder = StageRecorder(progress)
-    token = _active.set(recorder)
     output = Path(settings.output_directory).expanduser().resolve()
-    output.mkdir(parents=True, exist_ok=True)
+    slack_notify.started(output, SLACK_LIVE, mode=settings.mode,
+                         period=period, scale=settings.pipeline.scale_meters)
     try:
-        try:
-            with recorder.stage("pipeline overhead"):
-                result = _execute_pipeline(settings)
-        finally:
-            _active.reset(token)
-            recorder.write(output)
+        with recorder.record(output), recorder.stage("pipeline overhead"):
+            result = _execute_pipeline(settings)
     except (Exception, KeyboardInterrupt) as exc:
         slack_notify.failed(output, SLACK_LIVE, recorder.failure_stage(exc),
                             event="cancelled" if isinstance(exc, KeyboardInterrupt) else "failed",
-                            period=(settings.past_date, settings.current_date), synthetic=settings.mode == "synthetic")
+                            period=period, synthetic=settings.mode == "synthetic")
         raise
     slack_notify.completed(output, SLACK_LIVE)
     return result

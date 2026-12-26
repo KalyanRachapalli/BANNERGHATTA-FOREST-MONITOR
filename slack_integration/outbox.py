@@ -85,6 +85,9 @@ class Outbox:
                 """SELECT id, run_id, event, purpose, payload, attempts, receipt
                 FROM jobs AS pending WHERE state='pending' AND due <= ?
                 AND NOT EXISTS (SELECT 1 FROM jobs AS active WHERE active.run_id=pending.run_id AND active.state='sending')
+                AND (pending.event='started' OR NOT EXISTS (
+                    SELECT 1 FROM jobs AS starter WHERE starter.run_id=pending.run_id
+                    AND starter.event='started' AND starter.state='pending'))
                 ORDER BY due, rowid LIMIT 1""", (now,),
             ).fetchone()
             if row is None:

@@ -87,7 +87,6 @@ class Settings:
     dedupe_hours: int = 24
     top_n: int = 10
     privacy: str = "coarse"
-    allow_exact: bool = False
     auth_issue: str = ""
 
     def destination(self, purpose: str) -> Destination:
@@ -139,11 +138,8 @@ def load_settings(*, preview: bool = False) -> Settings:
         destinations[purpose] = Destination(channel if usable_bot else "", hook)
     privacy = get("COORDINATE_PRIVACY", "coarse")
     privacy = "rank_only" if privacy == "none" else privacy
-    allow_exact = get("ALLOW_EXACT") == "1"
-    if privacy not in {"coarse", "rank_only", "exact"}:
-        raise ConfigurationError("Set SLACK_COORDINATE_PRIVACY to coarse, rank_only, or exact.")
-    if privacy == "exact" and not allow_exact:
-        raise ConfigurationError("Exact Slack coordinates require SLACK_ALLOW_EXACT=1.")
+    if privacy not in {"coarse", "rank_only"}:
+        raise ConfigurationError("Set SLACK_COORDINATE_PRIVACY to coarse or rank_only. Exact locations are disabled.")
     try:
         top_n, dedupe_hours = int(get("TOP_N", "10")), int(get("DEDUPE_HOURS", "24"))
     except ValueError:
@@ -176,7 +172,6 @@ def load_settings(*, preview: bool = False) -> Settings:
         dedupe_hours=dedupe_hours,
         top_n=top_n,
         privacy=privacy,
-        allow_exact=allow_exact,
         auth_issue=auth_issue,
     )
 

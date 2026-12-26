@@ -17,8 +17,16 @@ from slack_integration import __main__ as cli
 from slack_integration import notify
 from slack_integration.client import DeliveryError, SlackClient
 from slack_integration.config import Destination, Settings
-from slack_integration.delivery import work_once
-from slack_integration.messages import ARCHIVE, FORECAST, PATROL, render
+from slack_integration.delivery import dry_run, work_once
+from slack_integration.messages import (
+    ARCHIVE,
+    FIELD_CHECK,
+    FORECAST,
+    HISTORICAL_PATROL,
+    LIVE,
+    PATROL,
+    render,
+)
 from slack_integration.outbox import Outbox
 
 EXACT = (12.8123681, 77.6156478)
@@ -79,11 +87,12 @@ def test_forecast_with_saved_holdout_metrics_has_no_missing_metrics_warning(fore
 
 def test_coarse_digest_only_shares_grid_centres(forecast, tmp_path):
     packet = render(_job(forecast, "patrol"), _config(tmp_path, top_n=1))
-    text = json.dumps({"card": packet.message, "files": packet.attachments})
+    text = dry_run(packet, "patrol")
     assert PRIVATE_PATH not in text
     assert all(str(value) not in text for value in EXACT)
-    files = [tmp_path / item["filename"] for item in packet.attachments]
-    for path, item in zip(files, packet.attachments, strict=True):
+    gpx_kml = [item for item in packet.attachments if isinstance(item["content"], str)]
+    files = [tmp_path / item["filename"] for item in gpx_kml]
+    for path, item in zip(files, gpx_kml, strict=True):
         path.write_text(item["content"], encoding="utf-8")
     gpx, kml = (ET.parse(path).getroot() for path in files)
     (point,) = gpx.findall("{*}wpt")
@@ -100,6 +109,8 @@ def test_coarse_digest_only_shares_grid_centres(forecast, tmp_path):
     assert "31%" in text and "Under 100 m" in text
     for private in ("8.57", "1.143", "31.415", "tile_4821_1415"):
         assert private not in text
+    pdf = packet.attachments[2]
+    assert pdf["filename"] == "patrol-brief-1km.pdf" and pdf["content"].startswith(b"%PDF-")
 
 
 def test_coarse_top_n_merges_all_zones_in_a_cell(forecast, tmp_path):
@@ -120,7 +131,7 @@ def test_coarse_top_n_merges_all_zones_in_a_cell(forecast, tmp_path):
     assert rows[0].split()[:3] == ["1", "4.4", "31%"]
     assert rows[0].endswith("3 zones in this cell")
     assert rows[1].split()[0] == "4"
-    for item, tag in zip(packet.attachments, ("wpt", "Placemark"), strict=True):
+    for item, tag in zip(packet.attachments[:2], ("wpt", "Placemark"), strict=True):
         assert len(ET.fromstring(item["content"]).findall(f".//{{*}}{tag}")) == 2
 
 
@@ -132,22 +143,16 @@ def test_patrol_rank_only_excludes_coordinates_and_metrics(forecast):
     assert all(value not in text for value in ("Area (ha)", "31%", "Road band", "grid centre", "127.0.0.1", str(EXACT[0])))
 
 
-def test_exact_requires_explicit_opt_in(forecast, monkeypatch):
+def test_exact_coordinates_are_disabled_even_with_legacy_opt_in(forecast, monkeypatch):
     from slack_integration.config import load_settings
 
     monkeypatch.setenv("SLACK_COORDINATE_PRIVACY", "exact")
-    monkeypatch.setenv("SLACK_ALLOW_EXACT", "0")
-    with pytest.raises(ValueError, match="ALLOW_EXACT"):
+    monkeypatch.setenv("SLACK_ALLOW_EXACT", "1")
+    with pytest.raises(ValueError, match="Exact locations are disabled"):
         load_settings(preview=True)
     job = _job(forecast, "patrol")
-    with pytest.raises(ValueError, match="explicit authorization"):
+    with pytest.raises(ValueError, match="coarse or rank_only"):
         render(job, Settings(privacy="exact"))
-    monkeypatch.setenv("SLACK_ALLOW_EXACT", "1")
-    packet = render(job, load_settings(preview=True))
-    text = json.dumps({"card": packet.message, "files": packet.attachments})
-    assert "Privacy warning" in text and str(EXACT[0]) in text
-    assert "8.57" not in text
-    assert {item["filename"] for item in packet.attachments} == {"patrol-exact.gpx", "patrol-exact.kml"}
 
 
 @pytest.mark.parametrize("event", ["failed", "cancelled", "stalled"])
@@ -171,6 +176,40 @@ def test_archive_stats_are_read_from_period_summary(tmp_path):
     assert "Tree-to-built candidates  1.25 ha" in text
     assert "Duration unavailable" in text
     assert "http" not in text
+
+
+def test_historical_card_uses_geographic_holdout_and_safe_patrol_exports(tmp_path, monkeypatch):
+    from slack_integration import messages
+
+    _json(tmp_path / LIVE, {})
+    _json(tmp_path / "run_config.json", {
+        "actual_comparison_dates": {"first": "2018-02-01", "second": "2021-02-01"},
+        "boundary": {"analysis_buffer_m": 5000, "wording": PRIVATE_PATH},
+        "screening_summary": {"vegetation_loss_area_ha": 2.4, "new_built_up_polygons": 4},
+    })
+    (tmp_path / "model").mkdir()
+    _json(tmp_path / "model/model_metrics.json", {"samples": 488, "holdout": {"roc_auc": 0.634},
+          "spatial_cv": {"roc_auc": {"mean": 0.99}}, "private_metadata": PRIVATE_PATH})
+    _json(tmp_path / HISTORICAL_PATROL, {"features": [{
+        "properties": {"mean_rank": 91.7, "area_ha": 2, "description": PRIVATE_PATH},
+        "geometry": {"type": "Point", "coordinates": EXACT[::-1]},
+    }]})
+    text = json.dumps(render(_job(tmp_path, artifact=LIVE), Settings()).message)
+    for value in ("Potential vegetation loss", "Potential built-up change patches", "Model samples  488",
+                  "Spatial holdout ROC-AUC (screening labels)  0.634", "low-confidence leads",
+                  "5 km analysis buffer (proxy)", FIELD_CHECK):
+        assert value in text
+    assert "0.99" not in text and PRIVATE_PATH not in text
+    spy = Mock(wraps=messages._patrol_brief)
+    monkeypatch.setattr(messages, "_patrol_brief", spy)
+    packet = render(_job(tmp_path, "patrol", LIVE), Settings())
+    text = dry_run(packet, "patrol")
+    assert "Relative susceptibility rank" in text and "P91.7" in text
+    for value in (*map(str, EXACT), PRIVATE_PATH):
+        assert value not in text and value not in repr(spy.call_args)
+    assert [item["filename"] for item in packet.attachments] == [
+        "patrol-1km.gpx", "patrol-1km.kml", "patrol-brief-1km.pdf",
+    ]
 
 
 def test_dry_run_uses_no_client_or_queue(forecast, monkeypatch, capsys, tmp_path):
@@ -227,6 +266,10 @@ def test_forecast_cli_queues_stage_failure_and_cancellation(tmp_path, monkeypatc
         with pytest.raises((SystemExit, KeyboardInterrupt)):
             forecast_pipeline.main()
         queue = Outbox(settings.outbox)
+        start = queue.claim(100)
+        assert start is not None and start.event == "started"
+        assert "Synthetic demonstration" in render(start, settings).message["text"]
+        queue.finish(start, "sent")
         job = queue.claim(100)
         assert job is not None and job.event == event
         assert "Data acquisition" in json.dumps(render(job, settings).message)

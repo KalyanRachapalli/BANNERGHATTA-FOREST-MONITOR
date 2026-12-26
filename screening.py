@@ -20,7 +20,7 @@ from config import (
     RASTER_NODATA,
     TARGET_CRS,
 )
-from performance import timed
+from performance import measure, record_detail, timed
 
 LOGGER = logging.getLogger(__name__)
 
@@ -445,11 +445,12 @@ def run_screening(
     mad_multiplier: float = 2.5,
 ) -> ScreeningResult:
     """Screen an aligned artifact stack for vegetation loss and new built-up land."""
-    with rasterio.open(Path(stack_path)) as dataset:
+    with measure("load screening raster"), rasterio.open(Path(stack_path)) as dataset:
         if dataset.crs is None:
             raise ValueError("aoi_stack.tif has no CRS.")
         stack = dataset.read().astype("float32")
         transform, crs, nodata = dataset.transform, dataset.crs, float(dataset.nodata if dataset.nodata is not None else RASTER_NODATA)
+    record_detail(kind="screening_raster", shape=list(stack.shape))
     ndvi_past, ndvi_present, ndbi_past, ndbi_present, dndvi, dndbi, valid = calculate_indices(stack, nodata)
     effective_dndvi, effective_dndbi = dndvi_threshold, dndbi_threshold
     if robust_mad:

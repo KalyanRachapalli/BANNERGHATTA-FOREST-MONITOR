@@ -1,11 +1,11 @@
-"""Read-only Streamlit views for the three-year forecast."""
+"""Streamlit views for saved forecasts and the local annual archive."""
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 from pathlib import Path
 
-import folium
 import geopandas as gpd
 import numpy as np
 import pandas as pd
@@ -13,12 +13,14 @@ import rasterio
 import streamlit as st
 from rasterio.enums import Resampling
 from rasterio.vrt import WarpedVRT
-from streamlit_folium import st_folium
 
 from config import CACHE_DIR
-from forecast_data import NODATA, SCHEMA
+from field_exports import forecast_study_boundary
+from forecast_data import NODATA, PAIR_YEARS, SCHEMA, local_forecast_years
 from forecast_exports import export_zones
-from forecast_pipeline import MAIN, MANIFEST
+from forecast_pipeline import MAIN, MANIFEST, PAIRED, run_forecast, run_paired_forecast
+from local_screening import cached_years, screen_period
+from map_ui import WEB_CRS, leaflet_bounds, map_raster, read_boundaries, render_maps
 
 TAB_NAMES = ("3-Year Future Forecast (2026–2029)", "Model Accuracy & 2021–2026 Proof",
              "Field Patrol Priorities & Exports")
@@ -53,25 +55,32 @@ def _zones(path, version):
 
 @st.cache_data(show_spinner=False)
 def _overlay(path, version, uncertainty_path, uncertainty_version, key, layer):
-    with rasterio.open(path) as source, WarpedVRT(source, crs="EPSG:4326", nodata=NODATA) as geo:
+    probability_layer = layer in {"Calibrated probability", "Scenario probability"}
+    uncertainty_layer = layer == "Tree uncertainty"
+    raster_path = uncertainty_path if uncertainty_layer else path
+    with rasterio.open(raster_path) as source, WarpedVRT(source, crs=WEB_CRS, nodata=NODATA) as geo:
         if source.tags().get("CACHE_KEY") != key:
             raise ValueError("Forecast raster generation differs from the completion manifest.")
         ratio = min(1., 900 / max(geo.width, geo.height))
         sizes = (max(1, round(geo.height * ratio)), max(1, round(geo.width * ratio)))
-        band = 1 if layer == "Calibrated probability" else 2
+        band = 1 if probability_layer or uncertainty_layer else 2
         values = geo.read(band, out_shape=sizes, resampling=Resampling.nearest)
         bounds = geo.bounds
     rgba = np.zeros((*values.shape, 4), dtype="uint8")
     valid = np.isfinite(values) & (values != NODATA)
-    if layer == "Calibrated probability":
+    if probability_layer:
         # The displayed opacity increases with absolute probability from 0 to 100%.
         probability = np.clip(values[valid], 0, 1)
         rgba[valid, :3] = RANK_COLORS[2]
         rgba[valid, 3] = (40 + probability * 200).astype("uint8")
+    elif uncertainty_layer:
+        spread = np.clip(values[valid] / .25, 0, 1)
+        rgba[valid, :3] = [81, 56, 131]
+        rgba[valid, 3] = (40 + spread * 200).astype("uint8")
     else:
         tier = np.digitize(values, [80, 90])
         if layer == "Risk × uncertainty":
-            with rasterio.open(uncertainty_path) as source, WarpedVRT(source, crs="EPSG:4326", nodata=NODATA) as geo:
+            with rasterio.open(uncertainty_path) as source, WarpedVRT(source, crs=WEB_CRS, nodata=NODATA) as geo:
                 if source.tags().get("CACHE_KEY") != key:
                     raise ValueError("Forecast uncertainty generation differs from its manifest.")
                 uncertainty = geo.read(1, out_shape=sizes, resampling=Resampling.nearest)
@@ -80,38 +89,65 @@ def _overlay(path, version, uncertainty_path, uncertainty_version, key, layer):
             rgba[valid, :3] = BIVARIATE_COLORS[tier[valid], spread[valid]]
         else:
             rgba[valid, :3] = RANK_COLORS[tier[valid]]
-        rgba[valid, 3] = 209
-    return rgba, [[bounds.bottom, bounds.left], [bounds.top, bounds.right]]
+        rgba[valid, 3] = 255
+    return rgba, leaflet_bounds(bounds)
 
 
 def _metric(value, style=".3f"):
     return format(value, style) if value is not None else "Unavailable"
 
 
-def _forecast_tab(root, manifest, report):
-    st.write("This map ranks standing forest by estimated chance of conversion to built land by 2029. "
+def _forecast_tab(root, manifest, report, archive=None):
+    first, last = manifest["inference"]
+    st.write(f"This map ranks forest standing in {first} by estimated chance of conversion to built land by {last}. "
              "Compare rank with the probability and tree disagreement before choosing patrol locations.")
     stats = manifest["stats"]
-    if stats.get("execution", {}).get("forecast_model") == "refit_through_2026":
+    execution = stats.get("execution", {})
+    paired = execution.get("forecast_model") == PAIRED
+    if paired:
+        st.caption(manifest["disclaimer"])
+    if execution.get("forecast_model") == "refit_through_2026":
         st.caption("The map uses a forecast refit with outcomes through 2026. Held-out scores and driver importance use the separate model fitted through 2021.")
     left, zones, confidence, boundary = st.columns(4)
     left.metric("High-Risk Standing Forest (ha)", f"{stats['high_risk_ha']:,.1f}")
     zones.metric("Top Priority Patrol Zones", f"{stats['high_priority_zones']:,}")
-    confidence.metric("Average Forecast Confidence", f"{stats['average_tree_agreement']:.0%}",
+    confidence.metric("Average tree agreement" if paired else "Average Forecast Confidence",
+                      f"{stats['average_tree_agreement']:.0%}",
                       help="Average tree agreement, computed as 1 minus twice the tree-score standard deviation. It measures ensemble spread.")
-    boundary.metric("Official ESZ Mask Status", "Applied" if manifest["official_esz_mask_applied"] else "5 km proxy")
-    choice = st.radio("Map layer", ["Forecast risk rank", "Calibrated probability", "Risk × uncertainty"], horizontal=True)
-    path, uncertainty_path = (root / name for name in ("forecast_3yr_2026_2029.tif", "forecast_3yr_uncertainty.tif"))
+    boundary.metric("Official ESZ Mask Status", "Applied" if manifest["official_esz_mask_applied"] else "Analytical buffer")
+    probability_label = "Scenario probability" if paired else "Calibrated probability"
+    choice = st.radio("Map layer", ["Forecast risk rank", probability_label, "Tree uncertainty", "Risk × uncertainty"], horizontal=True)
+    path, uncertainty_path = (root / name for name in (f"forecast_3yr_{first}_{last}.tif", "forecast_3yr_uncertainty.tif"))
     rgba, bounds = _overlay(path, _mtime(path), uncertainty_path, _mtime(uncertainty_path), manifest["cache_key"], choice)
-    center = [(bounds[0][i] + bounds[1][i]) / 2 for i in range(2)]
-    fmap = folium.Map(location=center, tiles="OpenStreetMap", control_scale=True)
-    folium.raster_layers.ImageOverlay(image=rgba, bounds=bounds, pixelated=True).add_to(fmap)
-    fmap.fit_bounds(bounds)
-    st_folium(fmap, height=400, use_container_width=True, returned_objects=[], key="forecast_map")
+    map_key = {probability_label: "probability", "Tree uncertainty": "uncertainty",
+               "Risk × uncertainty": "forecast-bivariate", "Forecast risk rank": "forecast-rank"}[choice]
+    rasters = [map_raster(rgba, bounds, map_key, choice)]
+    observed = root / "forecast_observed_change.tif"
+    comparison = manifest.get("observed_comparison") or [first, last]
+    observed_label = (f"Overlay observed {comparison[0]}–{comparison[1]} change" if paired
+                      else "Compare against actual observed change")
+    if observed.exists() and st.checkbox(observed_label):
+        with rasterio.open(observed) as src, WarpedVRT(src, crs=WEB_CRS, nodata=NODATA) as geo:
+            if src.tags().get("CACHE_KEY") != manifest["cache_key"]:
+                raise ValueError("Observed map differs from this forecast generation.")
+            observed_pixels = geo.read(1, out_shape=rgba.shape[:2]) == 1
+        observed_overlay = np.zeros_like(rgba)
+        observed_overlay[observed_pixels] = [53, 148, 218, 255]
+        rasters.append(map_raster(observed_overlay, bounds, "forecast-observed", "Observed trees-to-built change"))
+        st.caption(f"Blue pixels were classified as trees in {comparison[0]} and built in {comparison[1]}.")
+    boundaries = read_boundaries(root / "inputs/aoi_boundaries.geojson", root / "aoi_boundaries.geojson",
+                                 *((archive / "aoi_boundaries.geojson",) if archive is not None else ()))
+    vectors = []
+    zones = root / "forecast_patrol_zones.geojson"
+    if zones.is_file():
+        geometry = _zones(zones, _mtime(zones)).to_crs("EPSG:4326").to_json(na="null", drop_id=True)
+        vectors.append({"key": "forecast-zones", "label": "Saved patrol zones", "geo": json.loads(geometry), "visible": False})
+    render_maps([{"label": "Forest conversion forecast", "rasters": rasters, "vectors": vectors}],
+                bounds, boundaries=boundaries)
     with st.expander("How to Read This Forecast", expanded=True):
         st.write("Risk rank compares forest pixels on a 0–100 scale. Ochre marks ranks 80–89 and red marks ranks 90 and above. "
-                 "On the probability layer, darker red means higher estimated probability. In the combined layer, "
-                 "lighter shades within each risk tier show greater disagreement among trees.")
+                 "Darker red means higher estimated probability. Darker purple means greater tree disagreement. "
+                 "In the combined layer, lighter shades show more disagreement within each risk tier.")
         st.caption(manifest["disclaimer"])
     importance = {DRIVERS[key]: report["driver_importance"][key] for key in DRIVERS if key in report["driver_importance"]}
     st.subheader("Which drivers the forest model used most")
@@ -132,7 +168,21 @@ def _table_row(label, metrics):
     return row
 
 
-def _accuracy_tab(report, manifest):
+def _accuracy_tab(report, manifest, root=None):
+    if root is not None and (root / "model/forecast_backtest.json").is_file():
+        rolling = json.loads((root / "model/forecast_backtest.json").read_text(encoding="utf-8"))
+        with st.expander("Rolling temporal backtest", expanded=True):
+            if rolling["status"] != "available":
+                st.info(rolling["message"])
+            else:
+                st.caption(rolling["design"])
+                st.dataframe([{"Cutoff": period["cutoff"], "Model": model,
+                               "ROC-AUC": score["roc_auc"], "PR-AUC": score["pr_auc"],
+                               "Precision@5%": score["precision_top_5pct"], "Brier": score["brier_score"]}
+                              for period in rolling["periods"] for model, score in period["models"].items()],
+                             hide_index=True)
+                st.json({str(period["cutoff"]): period["models"]["random_forest"]["reliability"]
+                         for period in rolling["periods"]}, expanded=False)
     st.subheader("Data source")
     provenance = manifest.get("provenance", report.get("provenance", "Unknown"))
     settings = manifest.get("stats", {}).get("execution", report.get("execution", {}))
@@ -142,6 +192,13 @@ def _accuracy_tab(report, manifest):
     if label.get("require_persistence", settings.get("persistent_labels", False)):
         rule += " with persistence where follow-up is available"
     st.write(f"**{provenance}** | TRAIN labels use {rule} | TRAIN negative-to-positive ratio {settings.get('neg_ratio', 1)}:1.")
+    if settings.get("forecast_model") == PAIRED:
+        sample = report["training_cohorts"][0]
+        st.write(f"Fitted on the observed 2021–2026 transition with {sample['sampled']:,} spatially thinned samples. "
+                 "This archive has no independent three-year validation period.")
+        st.caption("Three-year scenario probabilities assume a constant annual conversion rate. "
+                   "Tree disagreement summarizes spread in the original five-year model.")
+        return
     st.caption("TEST labels use Dynamic World argmax.")
     features = manifest.get("feature_names", report.get("feature_names", []))
     st.write("Forecast predictors")
@@ -212,7 +269,8 @@ def _patrol_tab(root, manifest):
         "Rank": selected["priority"],
         "Coordinates": [f"{lat:.5f}, {lon:.5f}" for lat, lon in zip(selected["latitude"], selected["longitude"], strict=True)],
         "3-Year Risk Score": selected["mean_rank"].round(1),
-        "Calibrated Probability": selected["mean_probability"].map("{:.2%}".format),
+        ("Scenario Probability" if manifest["stats"].get("execution", {}).get("forecast_model") == PAIRED
+         else "Calibrated Probability"): selected["mean_probability"].map("{:.2%}".format),
         "Uncertainty": selected["mean_uncertainty"].round(4),
         "Distance to Nearest Road (m)": selected["nearest_road_distance_m"],
         "Distance to Boundary (m)": selected["analysis_boundary_distance_m"].round(0),
@@ -223,8 +281,13 @@ def _patrol_tab(root, manifest):
     for column, kind, mime in zip(columns, ("GeoJSON", "KML", "GPX", "PDF"), ("application/geo+json",
                                    "application/vnd.google-earth.kml+xml", "application/gpx+xml", "application/pdf"), strict=True):
         label = "1-Page PDF Patrol Brief" if kind == "PDF" else kind
-        column.download_button(label, export_zones(selected, provenance, kind),
-                               file_name=f"bannerghatta_2026_2029_{provenance.lower()}.{kind.lower()}", mime=mime)
+        try:
+            boundary = forecast_study_boundary(root, manifest) if kind == "KML" else None
+        except (OSError, ValueError) as exc:
+            column.warning(f"KML export unavailable: {exc}")
+            continue
+        column.download_button(label, export_zones(selected, provenance, kind, manifest["inference"], disclaimer=manifest["disclaimer"], boundary=boundary),
+                               file_name=f"bannerghatta_{manifest['inference'][0]}_{manifest['inference'][1]}_{provenance.lower()}.{kind.lower()}", mime=mime)
 
 
 def render_forecast_tabs(tabs=None):
@@ -241,14 +304,14 @@ def render_forecast_tabs(tabs=None):
     except FileNotFoundError:
         for tab in tabs:
             with tab:
-                st.info("Choose a results folder containing a completed 2026–2029 forecast to view this tab.")
+                st.info("Choose a results folder containing a completed three-year forecast to view this tab.")
         return
     except (OSError, ValueError, KeyError) as exc:
         for tab in tabs:
             with tab:
                 st.error(f"Forecast files could not be opened: {exc}")
         return
-    for tab, render in zip(tabs, (lambda: _forecast_tab(root, manifest, report), lambda: _accuracy_tab(report, manifest),
+    for tab, render in zip(tabs, (lambda: _forecast_tab(root, manifest, report), lambda: _accuracy_tab(report, manifest, root),
                                   lambda: _patrol_tab(root, manifest)), strict=True):
         with tab:
             if manifest["provenance"] == "SYNTHETIC":
@@ -259,3 +322,136 @@ def render_forecast_tabs(tabs=None):
                 render()
             except (OSError, ValueError, KeyError) as exc:
                 st.error(f"Forecast layer could not be displayed: {exc}")
+
+
+@st.cache_data(show_spinner=False)
+def _historical_preview(path, version):
+    with rasterio.open(path) as src, WarpedVRT(src, crs=WEB_CRS, nodata=NODATA) as geo:
+        scale = min(1, 900 / max(geo.height, geo.width))
+        data = geo.read(out_shape=(5, max(1, round(geo.height*scale)), max(1, round(geo.width*scale))))
+        b = geo.bounds
+    return data, leaflet_bounds(b)
+
+
+def _historical_result(output, archive):
+    result = json.loads((output / "period_summary.json").read_text(encoding="utf-8"))
+    st.metric("Forest classified as built", f"{result['conversion_ha']:,.2f} ha",
+              help=f"{result['conversion_km2']:.4f} km²")
+    st.caption(f"{result['polygons']:,} conversion patches across {result['paired_land_cover_ha']:,.1f} ha "
+               "with land-cover observations in both seasons.")
+    path = output / "historical_change.tif"
+    data, bounds = _historical_preview(path, _mtime(path))
+    options = ["Before vs. after NDVI", "Change in NDVI", "Change in NDBI", "Forest to built",
+               "NDVI change per year"]
+    layer = st.radio("Historical map layer", options, horizontal=True)
+    if layer == options[0]:
+        split = st.slider("Before / after divider (%)", 0, 100, 50)
+        values = data[1].copy()
+        col = round(values.shape[1] * split / 100)
+        values[:, :col] = data[0, :, :col]
+        st.caption(f"Left: {result['start_year']} · Right: {result['end_year']} · Green indicates higher NDVI.")
+    elif layer == options[4]:
+        years = result["end_year"] - result["start_year"]
+        values = np.where(data[2] == NODATA, NODATA, data[2] / years)
+        st.caption(f"NDVI difference divided by {years} years between the two dry-season snapshots.")
+    else:
+        values = data[options.index(layer)+1]
+        if layer in options[1:3]:
+            st.caption("Brown indicates a decrease, cream little change, and green an increase.")
+    rgba = np.zeros((*values.shape, 4), dtype="uint8")
+    valid = np.isfinite(values) & (values != NODATA)
+    if layer == options[3]:
+        rgba[valid & (values == 1)] = [184, 58, 45, 255]
+        st.caption("Red marks a change from the trees class to the built class.")
+    else:
+        limits = [-1, 0, 1] if layer == options[0] else [-.5, 0, .5]
+        for i, colors in enumerate(((140, 241, 25), (72, 234, 113), (47, 209, 66))):
+            rgba[valid, i] = np.interp(values[valid], limits, colors)
+        rgba[valid, 3] = 255
+        if layer == options[0] and 0 < col < values.shape[1]:
+            rgba[:, col] = [30, 30, 30, 255]
+    polygon_file = output / "forest_to_built.geojson"
+    polygons = polygon_file.read_bytes()
+    map_key = ("ndvi", "dndvi", "dndbi", "forest_to_built", "ndvi_rate")[options.index(layer)]
+    vectors = [{"key": "built", "label": "Trees-to-built transition polygons", "geo": json.loads(polygons)}] if layer == options[3] else []
+    boundaries = read_boundaries(output / "aoi_boundaries.geojson", archive / "aoi_boundaries.geojson")
+    render_maps([{"label": "Historical dry-season comparison",
+                  "rasters": [map_raster(rgba, bounds, map_key, layer)], "vectors": vectors}],
+                bounds, boundaries=boundaries)
+    st.download_button("Download conversion polygons", polygons, file_name=polygon_file.name)
+    st.caption(f"Full-resolution GeoTIFF and polygons: {output.resolve()}")
+
+
+def render_local_workspace():
+    archive = Path(st.text_input("Local data folder", os.environ.get("BANNERGHATTA_DATA_DIR", "data/bannerghatta_local"))).expanduser()
+    try:
+        years = cached_years(archive)
+        forecast_years = local_forecast_years(archive)
+        metadata = json.loads((archive / "download_manifest.json").read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        st.info("Download the archive to this folder first. See docs/LOCAL_DATA_SETUP.md.")
+        return
+    except (ValueError, OSError) as exc:
+        st.error(str(exc))
+        return
+    identity = hashlib.sha256(json.dumps([str(archive.resolve()), metadata["years"], metadata.get("vectors")],
+                                         sort_keys=True).encode()).hexdigest()[:16]
+    runs = Path("outputs/local_runs") / identity
+    st.caption(f"{metadata['provenance']} · 10 m · EPSG:32643 · January–April dry-season composites")
+    history, forecast = st.tabs(["Historical change screening", "Three-year forecast"])
+    with history:
+        if len(years) < 2:
+            st.info("Download at least two years to compare seasons.")
+        else:
+            c1, c2 = st.columns(2)
+            start_options = years[:-1]
+            start = c1.selectbox("Start year", start_options,
+                                 index=start_options.index(PAIR_YEARS[0]) if PAIR_YEARS[0] in start_options else 0)
+            end_options = [year for year in years if year > start]
+            end = c2.selectbox("End year", end_options, index=len(end_options) - 1)
+            st.caption("Each year represents its January–April composite.")
+            output = runs / f"screen-{start}-{end}"
+            try:
+                if st.button("Compare seasons") and not (output / "period_summary.json").is_file():
+                    with st.spinner("Computing differences and conversion polygons"):
+                        screen_period(archive, output, start, end)
+                if (output / "period_summary.json").is_file():
+                    _historical_result(output, archive)
+            except (ValueError, OSError) as exc:
+                st.error(str(exc))
+    with forecast:
+        if not forecast_years:
+            st.info("Download the 2021 and 2026 seasons to generate a forecast from the local archive.")
+            return
+        paired = forecast_years == PAIR_YEARS
+        allowed = [year for year in forecast_years if year >= 2021]
+        base = st.selectbox("Forecast base year", allowed, index=len(allowed)-1)
+        st.subheader(f"{base} → {base+3}")
+        if paired:
+            st.caption("Two snapshots are available. The model uses 2021–2026 change to project a three-year scenario.")
+            if base == PAIR_YEARS[0]:
+                st.caption("This retrospective map uses the 2026 outcome for fitting. The optional overlay shows the observed 2021–2026 interval.")
+        fast = st.checkbox("Fast model fit" if paired else "Fast model evaluation", value=True)
+        preset = "fast" if fast else "full"
+        output = runs / f"forecast-{base}-{base+3}-{'paired-' if paired else ''}{preset}"
+        try:
+            if st.button("Generate forecast") and not (output / MANIFEST).exists():
+                with st.spinner("Fitting the Random Forest and generating maps from local imagery"):
+                    fit = run_paired_forecast if paired else run_forecast
+                    fit(archive, output, base_year=base, fast=fast)
+            if (output / MANIFEST).exists():
+                manifest, report = _reports(output, _mtime(output / MANIFEST), _mtime(output / "model/forecast_evaluation.json"))
+                _forecast_tab(output, manifest, report, archive=archive)
+                with st.expander("Accuracy and held-out evaluation"):
+                    _accuracy_tab(report, manifest, output)
+                with st.expander("Patrol priorities and downloads"):
+                    _patrol_tab(output, manifest)
+                st.caption(f"Saved forecast: {output.resolve()}")
+        except (ValueError, OSError) as exc:
+            st.error(str(exc))
+
+
+if __name__ == "__main__":
+    st.set_page_config(page_title="Bannerghatta local archive", layout="wide")
+    st.title("Bannerghatta Forest Monitor")
+    render_local_workspace()

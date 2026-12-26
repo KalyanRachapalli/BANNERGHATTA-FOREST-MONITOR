@@ -32,12 +32,12 @@ EXTRA_FEATURES = (*(f"built_fraction_{size}m" for size in NEIGHBORHOODS),
                   "ndvi_slope_last_3", "ndvi_declines_last_3", "anchor_toa")
 
 
-def read_roads(path: Path | None, *, require_refit=False):
+def read_roads(path: Path | None, *, require_refit=False, base_year=2026):
     if path is None:
         return {}
     data = json.loads(path.read_text(encoding="utf-8"))
     roads = {}
-    anchors = range(2016, 2027) if require_refit else (*range(2016, 2024), 2026)
+    anchors = range(2016, 2027) if require_refit else sorted({*range(2016, 2024), base_year})
     for year in anchors:
         if str(year) not in data:
             raise ValueError(f"Dated OSM snapshots need a verified file for anchor year {year}.")
@@ -50,35 +50,40 @@ def read_roads(path: Path | None, *, require_refit=False):
     return roads
 
 
-def feature_dates(anchor: int, road_day: str | None = None, *, extra_features=False):
+def feature_dates(anchor: int, road_day: str | None = None, *, extra_features=False, prior_years=None):
     """Use an exclusive May 1 cutoff after the anchor's dry season."""
     cutoff = f"{anchor}-05-01"
     earlier = max(2016, anchor - 5)
+    expected = tuple(range(earlier, anchor))
+    history = expected if prior_years is None else tuple(prior_years)
+    sparse = history != expected
     periods = {
         feature: {"name": feature, "start": f"{anchor}-01-01", "end": f"{anchor}-04-30"}
         for feature in ("d_edge", "d_built", "ndvi", "nbr", "bsi")
     }
     for key in ("hist_loss_rate", "ndvi_trend", "ndvi_std", "nbr_trend", "nbr_std", "bsi_trend",
                 "bsi_std", "history_years"):
-        periods[key] = ({"name": key, "start": f"{earlier}-01-01", "end": f"{anchor - 1}-04-30"}
-                        if anchor > earlier else {"name": key, "temporal_scope": "static"})
+        two_point = sparse and len(history) == 1 and key.endswith("_trend")
+        periods[key] = ({"name": key, "start": f"{history[0]}-01-01",
+                         "end": f"{anchor if two_point else history[-1]}-04-30"}
+                        if history else {"name": key, "temporal_scope": "static"})
     periods["rain_anomaly"] = {"name": "rain_anomaly", "start": f"{anchor - 1}-01-01", "end": f"{anchor - 1}-12-31"}
     for key in ("d_boundary", "slope", "elevation", "aspect_sin", "aspect_cos", "horizon_years"):
         periods[key] = {"name": key, "temporal_scope": "static"}
     if road_day:
         periods["d_road"] = {"name": "d_road", "start": road_day, "end": road_day}
     if extra_features:
+        recent = tuple(year for year in history if year >= anchor - 2)
         for name in EXTRA_FEATURES:
-            if name.startswith("forest_loss_rate_") and anchor < 2018:
-                periods[name] = {"name": name, "temporal_scope": "static"}
-            else:
-                start = anchor
-                end = anchor
-                if name.startswith("forest_loss_rate_"):
-                    start, end = anchor - 2, anchor - 1
-                elif name.startswith("ndvi_"):
-                    start = max(2016, anchor - 2)
-                periods[name] = {"name": name, "start": f"{start}-01-01", "end": f"{end}-04-30"}
+            start = end = anchor
+            if name.startswith("forest_loss_rate_"):
+                if len(recent) < 2:
+                    periods[name] = {"name": name, "temporal_scope": "static"}
+                    continue
+                start, end = recent
+            elif name.startswith("ndvi_"):
+                start = recent[0] if recent else history[-1] if history else anchor
+            periods[name] = {"name": name, "start": f"{start}-01-01", "end": f"{end}-04-30"}
     assert_features_precede_t0(periods.values(), cutoff)
     return periods
 
@@ -103,7 +108,7 @@ def _valid_spectrum(image):
     return (np.isfinite(image[:5]) & (image[:5] != NODATA)).all(axis=0)
 
 
-def _prior_features(root, anchor, pixels):
+def _prior_features(anchor, pixels, prior_paths, current_indices):
     """Fit pixel-wise moments on up to five strictly earlier dry seasons."""
     size = len(pixels[0])
     count = np.zeros(size, dtype="int16")
@@ -116,8 +121,8 @@ def _prior_features(root, anchor, pixels):
     opportunities = np.zeros(size, dtype="int16")
     losses = np.zeros(size, dtype="int16")
     previous = None
-    for year in range(max(2016, anchor - 5), anchor):
-        with rasterio.open(annual_path(root, year)) as source:
+    for year, path in prior_paths.items():
+        with rasterio.open(path) as source:
             data = source.read((1, 2, 3, 4, 5, 9, 10))[:, pixels[0], pixels[1]]
         valid = _valid_spectrum(data)
         values = _indices(data)
@@ -141,6 +146,11 @@ def _prior_features(root, anchor, pixels):
     time_variance = sum_time2 - sum_time ** 2 / denominator
     trends = np.divide(sum_time_value - sums * sum_time / denominator, time_variance,
                        out=np.zeros_like(sums), where=time_variance > 0)
+    if len(prior_paths) == 1 and anchor > max(2016, anchor - 5) + 1:
+        # A single older snapshot provides a rate only when paired with the anchor.
+        paired = count == 1
+        trends[:, paired] = (np.stack([values[paired] for values in current_indices]) - sums[:, paired]) / (
+            anchor - next(iter(prior_paths)))
     missing = np.full(size, -1, dtype="float32")
     rate = np.divide(losses, opportunities, out=missing, where=opportunities > 0)
     return rate, trends, std, count, early_toa
@@ -154,19 +164,20 @@ def _neighborhood_ratio(numerator, denominator, size, pixels):
     return np.divide(events, count, out=np.full_like(events, -1), where=count > 0)
 
 
-def _extra_predictors(root, year, pixels, inside, known_cover, current_cover, ndvi, toa):
+def _extra_predictors(year, pixels, inside, known_cover, current_cover, ndvi, toa, prior_paths):
     """Neighborhood context and recent NDVI history available by the anchor."""
     built = known_cover & (current_cover == BUILT)
     columns = [_neighborhood_ratio(built, known_cover, width, pixels) for width in NEIGHBORHOODS]
     history = []
-    for prior in range(max(2016, year - 2), year):
-        with rasterio.open(annual_path(root, prior)) as source:
+    recent_years = [prior for prior in prior_paths if prior >= year - 2]
+    for prior in recent_years or list(prior_paths)[-1:]:
+        with rasterio.open(prior_paths[prior]) as source:
             cover = source.read(10)
             red, nir = source.read((1, 2))[:, pixels[0], pixels[1]]
         valid = np.isfinite(red) & np.isfinite(nir) & (red != NODATA) & (nir != NODATA)
-        history.append((cover, _ratio(nir, red), valid))
+        history.append((prior, cover, _ratio(nir, red), valid))
     if len(history) == 2:
-        earlier, recent = history[0][0], history[1][0]
+        earlier, recent = history[0][1], history[1][1]
         eligible = inside & (earlier == TREE) & np.isin(recent, np.arange(9))
         loss = eligible & (recent != TREE)
         columns.extend(_neighborhood_ratio(loss, eligible, width, pixels) for width in NEIGHBORHOODS)
@@ -178,21 +189,27 @@ def _extra_predictors(root, year, pixels, inside, known_cover, current_cover, nd
     slope = np.zeros_like(ndvi)
     declines = np.zeros_like(ndvi)
     if history:
-        _, previous, valid = history[-1]
-        slope[valid] = ndvi[valid] - previous[valid]
+        prior, _, previous, valid = history[-1]
+        slope[valid] = (ndvi[valid] - previous[valid]) / (year - prior)
         declines += valid & (ndvi < previous)
     if len(history) == 2:
-        _, older, older_valid = history[0]
-        slope[older_valid] = (ndvi[older_valid] - older[older_valid]) / 2
+        older_year, _, older, older_valid = history[0]
+        slope[older_valid] = (ndvi[older_valid] - older[older_valid]) / (year - older_year)
         declines += valid & older_valid & (previous < older)
     return [*columns, slope, declines, toa]
 
 
-def anchor_predictors(root, year, profile, mask, boundary, road=None, *, extra_features=False):
+def anchor_predictors(root, year, profile, mask, boundary, road=None, *, extra_features=False, spatial_only=False):
     road_day, road_path = road or (None, None)
-    dates = feature_dates(year, road_day, extra_features=extra_features)
+    prior_paths = {}
+    if not spatial_only:
+        for prior in range(max(2016, year - 5), year):
+            path = annual_path(root, prior)
+            if path.is_file():
+                prior_paths[prior] = path
+    dates = feature_dates(year, road_day, extra_features=extra_features, prior_years=prior_paths)
     with rasterio.open(annual_path(root, year)) as source:
-        image = source.read()
+        image = source.read(tuple(range(1, 12)))
     available = mask & _valid_spectrum(image) & np.isfinite(image[5:9]).all(axis=0)
     available &= (image[5:8] != NODATA).all(axis=0) & np.isin(image[8], [0, 1])
     forest = available & (image[9] == TREE)
@@ -204,10 +221,16 @@ def anchor_predictors(root, year, profile, mask, boundary, road=None, *, extra_f
     distances = [_distance(cells, pixels) for cells in (edges, known_cover & (image[9] == BUILT), boundary_cells)]
     anchor = image[:, pixels[0], pixels[1]]
     ndvi, nbr, bsi = _indices(anchor)
-    extras = (_extra_predictors(root, year, pixels, mask, known_cover, image[9], ndvi, anchor[8])
+    extras = (_extra_predictors(year, pixels, mask, known_cover, image[9], ndvi, anchor[8], prior_paths)
               if extra_features else [])
     del image
-    rate, trends, std, history_count, early_toa = _prior_features(root, year, pixels)
+    if spatial_only:
+        rate = np.full_like(ndvi, -1)
+        trends = std = np.zeros((3, len(ndvi)), dtype="float32")
+        history_count = np.zeros_like(ndvi)
+        early_toa = np.zeros(len(ndvi), dtype=bool)
+    else:
+        rate, trends, std, history_count, early_toa = _prior_features(year, pixels, prior_paths, (ndvi, nbr, bsi))
     aspect = np.deg2rad(anchor[7])
     rain = anchor[10]
     if not (np.isfinite(rain) & (rain != NODATA)).all():

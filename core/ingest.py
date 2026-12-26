@@ -12,6 +12,8 @@ from synthetic_data import (
     load_precomputed_bundle,
 )
 
+from .live_cache import cache_key, load_cached, publish_cache
+
 
 @timed('ingest')
 def load_inputs(mode: str, output_directory: Path, pipeline_settings: PipelineSettings,
@@ -28,9 +30,21 @@ def load_inputs(mode: str, output_directory: Path, pipeline_settings: PipelineSe
     elif mode == "live":
         if reuse_live_input:
             bundle = load_precomputed_bundle(directory)
-            refresh_hansen_reference(bundle, pipeline_settings)
+            if not bundle.hansen_2023_24_path.is_file():
+                refresh_hansen_reference(bundle, pipeline_settings)
         else:
-            bundle = build_gee_bundle(directory, pipeline_settings, past_date, current_date, same_season=same_season)
+            # Same-season runs already receive the effective date from the caller.
+            if same_season:
+                try:
+                    current_date = current_date.replace(month=past_date.month, day=past_date.day)
+                except ValueError:
+                    current_date = current_date.replace(month=past_date.month, day=28)
+            cache_dir = pipeline_settings.cache_dir / "gee-products"
+            key = cache_key(pipeline_settings, past_date, current_date)
+            bundle = None if pipeline_settings.use_drive_export else load_cached(cache_dir, key, directory)
+            if bundle is None:
+                bundle = build_gee_bundle(directory, pipeline_settings, past_date, current_date)
+                publish_cache(cache_dir, key, bundle)
     else:
         raise ValueError("mode must be synthetic, precomputed, or live.")
     return bundle

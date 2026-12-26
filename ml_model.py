@@ -53,7 +53,7 @@ from config import (
 )
 from feature_policy import assert_features_precede_t0
 from field_exports import enrich_patrol_zones
-from performance import measure, timed
+from performance import measure, record_detail, timed
 from screening import ScreeningResult
 from toa_stratification import (
     fallback_share_bin,
@@ -453,6 +453,8 @@ def train_spatial_model(drivers: DriverStack, screening: ScreeningResult, total_
     buffer_gap_meters = selected_block_size / 2.0
     rows, cols, y = _balanced_samples(labels, drivers.valid_mask & (labels != 255), drivers.transform, total_samples, selected_block_size, cap_fraction, seed)
     x = drivers.data[:, rows, cols].T
+    record_detail(kind="model_input", grid_shape=list(drivers.valid_mask.shape),
+                  samples=int(x.shape[0]), features=int(x.shape[1]))
     groups = _block_groups(rows, cols, drivers.transform, selected_block_size)
     xy = np.column_stack([drivers.transform.c + (cols + 0.5) * drivers.transform.a,
                           drivers.transform.f + (rows + 0.5) * drivers.transform.e])
@@ -642,7 +644,8 @@ def train_spatial_model(drivers: DriverStack, screening: ScreeningResult, total_
     # The production model learns from all balanced samples after validation.
     final_parameters = tuning.get("best_parameters", {"n_estimators": 100, "max_depth": 10, "min_samples_leaf": 2})
     final_model = RandomForestClassifier(**final_parameters, random_state=seed, n_jobs=1, class_weight="balanced")
-    final_model.fit(x, y)
+    with measure("final model training"):
+        final_model.fit(x, y)
     return final_model, metrics, importance
 
 

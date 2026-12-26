@@ -13,6 +13,10 @@ __pycache__/
 .env.*
 !.env.example
 
+# Downloaded geospatial data and generated local runs
+/data/bannerghatta_local/
+/outputs/local_runs/
+
 # Local notification state and logs
 *.sqlite
 *.sqlite-*
@@ -22,3 +26,7 @@ __pycache__/
 *.db-*
 *.log
 *.log.*
+
+# Generated maps and the CCA report stay local
+outputs/
+docs/cca_report/

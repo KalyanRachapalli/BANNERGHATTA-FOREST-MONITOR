@@ -28,6 +28,7 @@ def main() -> int:
     """Run all local pipeline stages and print a compact verification summary."""
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--mode", choices=("synthetic", "live"), default="synthetic", help="Use offline demo data (default) or live Earth Engine data.")
+    parser.add_argument("--timeout-seconds", type=int, default=600, help="Hard limit for this run (default: 600 s).")
     parser.add_argument("--reuse-live-input", action="store_true", help="For live mode, reuse a completed Earth Engine bundle already under OUTPUT/input instead of downloading it again.")
     parser.add_argument("--scale", type=int, default=20, choices=(10, 20, 30), help="Raster pixel size in meters (default: 20).")
     parser.add_argument("--output", type=Path, default=None, help="Output directory (default: a timestamped folder under CACHE_DIR/verification).")
@@ -41,15 +42,17 @@ def main() -> int:
     parser.add_argument("--forecast", action="store_true",
                         help="Also verify Part 2 in an isolated subfolder (synthetic mode only).")
     args = parser.parse_args()
+    if args.timeout_seconds <= 0:
+        parser.error("--timeout-seconds must be positive.")
     if args.forecast and args.mode != "synthetic":
         parser.error("Use forecast_pipeline.py for live or precomputed Part 2 execution.")
     faulthandler.dump_traceback_later(120, repeat=True)
     def stop_overrun():
+        print(f"Pipeline exceeded the {args.timeout_seconds}s limit. See run_timings.json for the last heartbeat.", flush=True)
         faulthandler.dump_traceback(all_threads=True)
         os._exit(124)
-    watchdog = threading.Timer(600, stop_overrun)
+    watchdog = threading.Timer(args.timeout_seconds, stop_overrun)
     watchdog.daemon = True
-    watchdog.start()
     logging.basicConfig(level=logging.INFO, format="%(levelname)s %(name)s: %(message)s")
     if args.output is None:
         output = Path(tempfile.mkdtemp(prefix="verify-pipeline-", dir=CACHE_DIR if CACHE_DIR.exists() else None))
@@ -59,6 +62,7 @@ def main() -> int:
     if args.forecast and (output / "forecast_3yr").exists():
         parser.error("Forecast outputs already exist under this directory. Choose a new --output folder.")
     settings = PipelineSettings(gee_project_id=os.environ.get("GEE_PROJECT_ID", ""), scale_meters=args.scale)
+    watchdog.start()
     try:
         past_date, selected_current_date = date.fromisoformat(args.past_date), date.fromisoformat(args.current_date)
         current_date = selected_current_date
@@ -80,6 +84,8 @@ def main() -> int:
         hansen_summary = run.hansen_comparison
     except EarthEngineSetupError as exc:
         parser.error(str(exc))
+    finally:
+        watchdog.cancel()
     rainfall = json.loads(bundle.rainfall_path.read_text(encoding="utf-8"))
     metrics = model.metrics
     print(f"Mode: {args.mode}")

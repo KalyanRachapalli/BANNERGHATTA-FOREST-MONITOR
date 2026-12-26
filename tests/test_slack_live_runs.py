@@ -27,6 +27,21 @@ def _events(settings):
         return db.execute("SELECT event FROM jobs ORDER BY rowid").fetchall()
 
 
+def test_dashboard_and_worker_share_one_start_event(tracked, tmp_path):
+    from slack_integration.messages import render
+
+    run = live_runs.LiveRun.open(tmp_path, mode="live", period=("2018-03-01", "2021-04-01"), scale=20)
+    live_runs.LiveRun.open(tmp_path, attempt=run.attempt)
+    run.finish("finished")
+    assert _events(tracked) == [("started",), ("finished",)]
+    queue = Outbox(tracked.outbox)
+    start = queue.claim(10)
+    assert start.run_id == run.run_id
+    details = render(start, tracked).message["blocks"][1]["text"]["text"]
+    assert details.splitlines() == ["Input  Live Earth Engine",
+                                    "Comparison dates  2018-03-01 to 2021-04-01", "Pixel size  20 m"]
+
+
 def test_hard_stop_commits_before_terminate(tracked, tmp_path):
     run = live_runs.LiveRun.open(tmp_path)
     run.attach(183)

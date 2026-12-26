@@ -1,6 +1,9 @@
 """Small field-oriented exports for ranked susceptibility polygons."""
 from __future__ import annotations
 
+import hashlib
+import logging
+import os
 import xml.etree.ElementTree as ET
 from io import BytesIO
 from pathlib import Path
@@ -10,7 +13,82 @@ import matplotlib
 
 matplotlib.use("Agg")
 import matplotlib.pyplot as plt
-from shapely.geometry import MultiPolygon, Polygon
+from shapely.errors import GEOSException
+from shapely.geometry import Polygon
+
+from model_reporting import WEAK_RANK_WARNING, weak_spatial_rank
+
+LOGGER = logging.getLogger(__name__)
+
+
+def study_boundary(path: Path, *, park_only=False):
+    """Read the saved park, ESZ or analytical buffer in the KML coordinate system."""
+    label = "park boundary" if park_only else "study boundary"
+    if not path.is_file():
+        raise FileNotFoundError(f"The saved {label} is unavailable.")
+    frame = gpd.read_file(path).to_crs(4326)
+    names = frame.get("name")
+    if names is None:
+        raise ValueError(f"The saved {label} has no named features.")
+    selected = frame[names == ("park_boundary" if park_only else "official_esz_boundary")]
+    if selected.empty and not park_only:
+        selected = frame[names.isin(("analytical_buffer_5km", "analytical_buffer"))]
+    if selected.empty or not selected.is_valid.all():
+        raise ValueError(f"A valid saved {label} is required.")
+    geometry = selected.geometry.union_all()
+    if geometry.is_empty or not geometry.is_valid or geometry.geom_type not in {"Polygon", "MultiPolygon"}:
+        raise ValueError(f"A valid polygon {label} is required.")
+    return geometry
+
+
+def forecast_study_boundary(root: Path, manifest, *, park_only=False):
+    """Recover the run boundary, including known local archives for older runs."""
+    root = root.resolve()
+    digests = {digest for path, digest in manifest.get("input_hashes", {}).items()
+               if str(path).replace("\\", "/").rsplit("/", 1)[-1] == "aoi_boundaries.geojson"}
+    saved_digest = manifest.get("artifacts", {}).get("aoi_boundaries.geojson")
+    if saved_digest:
+        digests.add(saved_digest)
+
+    def matches(path):
+        with path.open("rb") as stream:
+            return hashlib.file_digest(stream, "sha256").hexdigest() in digests
+
+    for path in (root / "aoi_boundaries.geojson", root / "inputs/aoi_boundaries.geojson"):
+        if path.resolve().is_relative_to(root) and path.is_file() and (not digests or matches(path)):
+            return study_boundary(path, park_only=park_only)
+    default = Path(__file__).resolve().parent / "data/bannerghatta_local"
+    archive = Path(os.environ.get("BANNERGHATTA_DATA_DIR") or default)
+    for directory in (archive, archive / "real_2021_2026", default, default / "real_2021_2026"):
+        path = directory / "aoi_boundaries.geojson"
+        if digests and path.is_file() and matches(path):
+            return study_boundary(path, park_only=park_only)
+    label = "park boundary" if park_only else "study boundary"
+    raise FileNotFoundError(f"The {label} used by this forecast is unavailable.")
+
+
+def kml_polygons(geometry, boundary, zone):
+    """Return only valid area geometry after clipping to the saved study boundary."""
+    def parts(value):
+        if isinstance(value, Polygon):
+            yield value
+        else:
+            for child in getattr(value, "geoms", ()):
+                yield from parts(child)
+
+    if geometry is None or geometry.is_empty or not geometry.is_valid:
+        LOGGER.warning("Skipping KML zone %s with empty or invalid geometry.", zone)
+        return []
+    try:
+        clipped = geometry.intersection(boundary) if boundary is not None else geometry
+    except GEOSException:
+        LOGGER.warning("Skipping KML zone %s because clipping failed.", zone)
+        return []
+    polygons = [part for part in parts(clipped) if part.is_valid and not part.is_empty and part.area > 0]
+    if not polygons or not clipped.is_valid:
+        LOGGER.warning("Skipping KML zone %s with no valid polygon after clipping.", zone)
+        return []
+    return polygons
 
 
 def enrich_patrol_zones(zones: gpd.GeoDataFrame, roads_path: Path | None,
@@ -65,12 +143,15 @@ def _ranked(zones: gpd.GeoDataFrame, limit: int) -> gpd.GeoDataFrame:
     return ranked.sort_values("_rank", ascending=False).head(limit)
 
 
-def zones_to_kml(zones: gpd.GeoDataFrame, limit: int = 20) -> bytes:
+def zones_to_kml(zones: gpd.GeoDataFrame, limit: int = 20, *, boundary=None) -> bytes:
     """Serialize ranked polygons as a portable KML document."""
     root = ET.Element("kml", xmlns="http://www.opengis.net/kml/2.2")
     document = ET.SubElement(root, "Document")
     ET.SubElement(document, "name").text = "Bannerghatta field-review zones"
     for index, row in _ranked(zones, limit).iterrows():
+        polygons = kml_polygons(row.geometry, boundary, index)
+        if not polygons:
+            continue
         placemark = ET.SubElement(document, "Placemark")
         ET.SubElement(placemark, "name").text = f"Priority {len(document)-1}"
         description = "; ".join(
@@ -78,8 +159,6 @@ def zones_to_kml(zones: gpd.GeoDataFrame, limit: int = 20) -> bytes:
             if key in row and row[key] is not None
         )
         ET.SubElement(placemark, "description").text = description + ". Relative screening rank only; verify in the field."
-        geometry = row.geometry
-        polygons = list(geometry.geoms) if isinstance(geometry, MultiPolygon) else [geometry]
         multi = ET.SubElement(placemark, "MultiGeometry") if len(polygons) > 1 else placemark
         for polygon in polygons:
             if not isinstance(polygon, Polygon):
@@ -108,7 +187,7 @@ def zones_to_gpx(zones: gpd.GeoDataFrame, limit: int = 20) -> bytes:
     return ET.tostring(root, encoding="utf-8", xml_declaration=True)
 
 
-def patrol_brief_pdf(zones: gpd.GeoDataFrame, limit: int = 10) -> bytes:
+def patrol_brief_pdf(zones: gpd.GeoDataFrame, limit: int = 10, *, metrics=None) -> bytes:
     """Create a one-page summary PDF of the highest-ranked field-review zones."""
     ranked = _ranked(zones, limit)
     buffer = BytesIO()
@@ -127,6 +206,8 @@ def patrol_brief_pdf(zones: gpd.GeoDataFrame, limit: int = 10) -> bytes:
                     f"analysis-boundary edge: {row.get('analysis_boundary_distance_m', 'unavailable')} m")
             figure.text(0.08, y, text, fontsize=9, va="top")
             y -= 0.064
+    if weak_spatial_rank(metrics):
+        figure.text(0.08, 0.15, WEAK_RANK_WARNING, fontsize=9, weight="bold", color="#8A2E24")
     figure.text(0.08, 0.09,
                 "Relative ranking only; not a calibrated probability, confirmed encroachment, or legal finding. "
                 "The 5 km boundary is an analytical proxy, not the notified ESZ. Verify every location in the field.",

@@ -12,10 +12,12 @@ from functools import lru_cache
 from pathlib import Path
 from time import monotonic
 
+from model_reporting import spatial_comparison_rows, weak_spatial_rank
+
 ROOT = Path(__file__).resolve().parent.parent
 BOUNDARIES = {"park": "Park and study-area boundaries"}
 VECTORS = {
-    "park": ("input/aoi_boundaries.geojson", "inputs/aoi_boundaries.geojson"),
+    "park": ("input/aoi_boundaries.geojson", "aoi_boundaries.geojson", "inputs/aoi_boundaries.geojson"),
     "loss": ("screening/vegetation_loss.geojson",),
     "built": ("screening/new_built_up.geojson",),
     "persist-loss": ("screening/vegetation_loss_persistent.geojson",),
@@ -58,7 +60,7 @@ REPORTS = {
     "persistence": "screening/persistence_summary.json", "mad": "screening/threshold_sensitivity.json",
     "causes": "screening/cause_evidence_status.json", "review": "validation/validation_report.json",
     "timing": "stage_timings.json", "evaluation": "model/forecast_evaluation.json",
-    "horizon": "model/horizon_comparison.json",
+    "horizon": "model/horizon_comparison.json", "backtest": "model/forecast_backtest.json",
 }
 DOWNLOADS = set(REPORTS.values()) | {r[0] for r in RASTERS.values()} | {
     item for group in VECTORS.values() for item in group
@@ -245,9 +247,15 @@ class Run:
                     layers[key] = label
             if "built" in vectors:
                 vectors["built"] = "Tree cover to built land"
+        evidence = {}
+        if self.kind == "historical" and not self.archive_screening:
+            metric_reports, _ = self.get_reports(("metrics",))
+            metrics = metric_reports.get("metrics", {})
+            evidence = {"roc_auc": metrics.get("spatial_cv", {}).get("roc_auc", {}),
+                        "weak": weak_spatial_rank(metrics), "baselines": spatial_comparison_rows(metrics)}
         return self.summary() | {"config": safe(config), "layers": layers, "files": files,
                                  "vectors": vectors,
-                                 "reports": reports, "errors": errors}
+                                 "reports": reports, "errors": errors, "spatial_evidence": evidence}
 
 
 @dataclass(frozen=True)
@@ -294,7 +302,7 @@ class Catalog:
                                     or metadata.get("season") != "January-April"
                                     or not probe.has(ARCHIVE_RASTER) or not probe.has(ARCHIVE_VECTORS["built"])):
                                 raise ValueError("Incomplete annual archive comparison.")
-                            if first < 2021 or last > 2026 or not probe.has(ARCHIVE_VECTORS["park"]):
+                            if first < 2016 or last > 2026 or not probe.has(ARCHIVE_VECTORS["park"]):
                                 continue
                             period = (str(first), str(last))
                         elif kind == "forecast":

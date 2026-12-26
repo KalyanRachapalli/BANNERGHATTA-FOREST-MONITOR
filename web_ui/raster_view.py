@@ -31,6 +31,9 @@ HISTORICAL_BIVARIATE = np.array([
 ], dtype=np.uint8)
 SPECTRAL = {"ndvi_past", "ndvi_present", "ndbi_past", "ndbi_present", "dndvi", "dndbi"}
 WEB_CRS = "EPSG:3857"
+NDVI_SCALE = ((0., .35, .7), ((154, 67, 44), (250, 242, 211), (17, 88, 57)))
+NDVI_CHANGE_SCALE = ((-.2, 0., .2), ((162, 45, 32), (249, 245, 228), (17, 102, 65)))
+NDVI_CHANGE_STEP = .10
 
 
 def feature_collection(path):
@@ -66,6 +69,35 @@ def render(run, key, threshold, medium, high):
     elif key == "quality" and run.vector("park"):
         sources.append(recorded_file(run, run.vector("park")))
     return _render(tuple(sources), key, threshold, medium, high, generation)
+
+
+def ndvi_comparison(run):
+    if not run.archive_screening:
+        raise KeyError("ndvi-comparison")
+    return _ndvi_comparison(*recorded_file(run, run.raster("dndvi")))
+
+
+@lru_cache(maxsize=28)
+def _ndvi_comparison(path, _modified):
+    count = decrease = increase = 0
+    totals = np.zeros(3, dtype="float64")
+    bands = tuple(ARCHIVE_BANDS[key] for key in ("ndvi_past", "ndvi_present", "dndvi"))
+    with rasterio.open(path) as source:
+        for _, window in source.block_windows(bands[0]):
+            block = source.read(bands, masked=True, window=window)
+            values = block.data
+            paired = (np.isfinite(values) & ~np.ma.getmaskarray(block)).all(axis=0)
+            count += int(np.count_nonzero(paired))
+            totals += np.sum(values, axis=(1, 2), dtype="float64", where=paired[None, ...])
+            decrease += int(np.count_nonzero(paired & (values[2] <= -NDVI_CHANGE_STEP)))
+            increase += int(np.count_nonzero(paired & (values[2] >= NDVI_CHANGE_STEP)))
+    keys = ("start_mean", "end_mean", "mean_change")
+    return dict(zip(keys, (totals / count).tolist() if count else [None] * len(keys), strict=True)) | {
+        "paired_pixels": count,
+        "decrease_share": decrease / count if count else None,
+        "increase_share": increase / count if count else None,
+        "change_step": NDVI_CHANGE_STEP,
+    }
 
 
 def source_band(source, band):
@@ -165,10 +197,17 @@ def _render(sources, key, threshold, medium, high, generation):
         rgba[valid, :3] = RANK[np.digitize(values[valid], [80, 90] if key == "forecast-rank" else [medium, high])]
         rgba[valid, 3] = 255
     else:
-        # Continuous display palette with a fixed domain across the comparison.
-        low, upper = (0., 50.) if key == "spread" else (-1., 1.)
-        for channel, colors in enumerate(((157, 247, 34), (69, 240, 106), (50, 215, 75))):
-            rgba[valid, channel] = np.interp(values[valid], [low, (low + upper) / 2, upper], colors)
+        # Display domains are fixed so the same NDVI value has the same color in either year.
+        if key in {"ndvi_past", "ndvi_present"}:
+            stops, colors = NDVI_SCALE
+        elif key == "dndvi":
+            stops, colors = NDVI_CHANGE_SCALE
+        else:
+            stops = (0., 25., 50.) if key == "spread" else (-1., 0., 1.)
+            colors = ((157, 69, 50), (247, 240, 215), (34, 106, 75))
+        rgba[valid, :3] = np.column_stack([
+            np.interp(values[valid], stops, channel) for channel in zip(*colors, strict=True)
+        ]).astype(np.uint8)
         rgba[valid, 3] = 255
     west, south, east, north = array_bounds(height, width, affine)
     lng, lat = transform(WEB_CRS, "EPSG:4326", [west, east], [south, north])

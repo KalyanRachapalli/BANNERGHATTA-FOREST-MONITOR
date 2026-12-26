@@ -2,6 +2,8 @@
 
 **Part 1** of this Python application screens paired Sentinel-2 dry-season composites for **Vegetation Loss / Land-Cover Change** and produces a **relative susceptibility rank** map. Its spatial model ranks screening-flagged change better than random under spatial cross-validation, measured against labels created by the screening rules. It is decision support, not a legal determination or validated future forecast.
 
+For the SEPM CCA demo, see the [offline tests, Slack setup and model summary](SEPM_CCA.md).
+
 ## What Part 1 produces
 
 - `aoi_stack.tif`: aligned 8-band float32 EPSG:32643 raster stack.
